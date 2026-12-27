@@ -153,7 +153,7 @@ def _parser() -> argparse.ArgumentParser:
     monitor.add_argument("--json", action="store_true", help="emit one JSON object per poll")
     monitor.add_argument("--aggressive", action="store_true", help="use faster low-cache recovery with hard queue and KV guards")
     monitor.add_argument("--max-concurrency", type=int, default=None,
-                         help="override maximum concurrency (default: 128)")
+                         help="optional explicit concurrency ceiling (default: no ceiling)")
     monitor.set_defaults(handler=_monitor)
 
     run = subparsers.add_parser("run", help="run a worker and publish a live JSON state file")
@@ -165,7 +165,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--verbose", action="store_true", help="also print recommendations to the terminal")
     run.add_argument("--aggressive", action="store_true", help="use faster low-cache recovery with hard queue and KV guards")
     run.add_argument("--max-concurrency", type=int, default=None,
-                     help="override maximum concurrency (default: 128)")
+                     help="optional explicit concurrency ceiling (default: no ceiling)")
     run.add_argument("command", nargs=argparse.REMAINDER, help="worker command after --")
     run.set_defaults(handler=_run)
     return parser

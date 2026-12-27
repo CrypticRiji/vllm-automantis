@@ -48,7 +48,7 @@ Install from PyPI with `python -m pip install "vllm-automantis"`, then use the c
 ```python
 from vllm_automantis import AutoMantisController
 
-controller = AutoMantisController()  # generic defaults: concurrency 1..128, start 4
+controller = AutoMantisController()  # generic defaults: start at 4; no fixed upper ceiling
 ```
 
 See [`examples/basic_async_worker.py`](examples/basic_async_worker.py) for a runnable async worker and Prometheus polling loop.
@@ -96,7 +96,7 @@ def request_vllm(request):
     return send_request(request)
 ```
 
-Both CLI modes poll every second by default (`--poll-interval`; legacy alias `--interval`). `run` also accepts `--verbose` to print recommendations while the worker runs. Both modes default to `max_concurrency=128`; pass `--max-concurrency N` to override. The KV predictor uses a four-second horizon and a rolling three-sample KV slope by default. When projected KV exceeds 84%, the target drops by two to four slots according to the slope and the client gate closes. The controller holds in the 77–83% target band, uses +4/+2/+1 below it according to headroom, and tries +1 micro-probes in-band after 10 quiet seconds. A new waiting queue or preemption cuts target to 85% of its prior value (minimum 8) and records a dynamic ceiling. Apply `RequestAdmissionGate` before each HTTP call; it also closes on current KV at 82% and projected KV above 84%.
+Both CLI modes poll every second by default (`--poll-interval`; legacy alias `--interval`). `run` also accepts `--verbose` to print recommendations while the worker runs. There is no default concurrency ceiling; pass `--max-concurrency N` only if you explicitly want one. The KV predictor uses a four-second horizon and a rolling three-sample KV slope by default. When projected KV exceeds 84%, the target drops by two to four slots according to the slope and the client gate closes. The controller holds in the 77–83% target band, uses +4/+2/+1 below it according to headroom, and tries +1 micro-probes in-band after 10 quiet seconds. A new waiting queue or preemption cuts target to 85% of its prior value (minimum 8). Apply `RequestAdmissionGate` before each HTTP call; it also closes on current KV at 82% and projected KV above 84%.
 
 ### MCP server
 
@@ -127,7 +127,7 @@ The class accepts matching keyword arguments, so applications can load environme
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `MIN_CONCURRENCY` | `1` | Lowest target |
-| `MAX_CONCURRENCY` | `128` | High fallback ceiling; CLI `--max-concurrency` overrides |
+| `MAX_CONCURRENCY` | unset | Optional explicit ceiling; unset means no fixed ceiling |
 | `INITIAL_CONCURRENCY` | `4` | Starting target |
 | `POLL_INTERVAL_S` | `1.0` | vLLM metrics poll interval in seconds |
 | `KV_PREDICTION_HORIZON_S` | `4` | Seconds ahead for the KV projection |

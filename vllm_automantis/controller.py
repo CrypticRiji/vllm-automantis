@@ -38,6 +38,7 @@ class ControlDecision:
     gen_tok_low: Optional[float]
     kv_rate: float = 0.0
     kv_projected: float = 0.0
+    # Kept for serialized/API compatibility; no concurrency ceiling is learned.
     last_ceiling: Optional[int] = None
     seconds_quiet: float = 0.0
 
@@ -108,7 +109,7 @@ class AutoMantisController:
     derive 90%/78% hysteresis thresholds from it.
     """
 
-    def __init__(self, *, min_concurrency: int = 1, max_concurrency: int = 128,
+    def __init__(self, *, min_concurrency: int = 1, max_concurrency: Optional[int] = None,
                  initial_concurrency: int = 4, kv_high: float = 0.85,
                  kv_low: float = 0.75, gen_tok_high: Optional[float] = None,
                  gen_tok_low: Optional[float] = None, cooldown_s: float = 12.0,
@@ -131,8 +132,8 @@ class AutoMantisController:
                  kv_predictive_very_low: float = 0.70,
                  quiet_probe_after_s: float = 10.0,
                  ceiling_recovery_s: float = 60.0):
-        if min_concurrency < 1 or max_concurrency < min_concurrency:
-            raise ValueError("concurrency bounds must satisfy 1 <= min <= max")
+        if min_concurrency < 1 or (max_concurrency is not None and max_concurrency < min_concurrency):
+            raise ValueError("concurrency bounds must satisfy 1 <= min <= max when max is set")
         if (gen_tok_high is None) != (gen_tok_low is None):
             raise ValueError("set both gen_tok_high and gen_tok_low, or neither")
         if gen_tok_low is not None and gen_tok_high <= gen_tok_low:
@@ -147,7 +148,9 @@ class AutoMantisController:
             raise ValueError("invalid predictive KV horizon or thresholds")
         self.min_concurrency = min_concurrency
         self.max_concurrency = max_concurrency
-        self.target_concurrency = min(max(initial_concurrency, min_concurrency), max_concurrency)
+        self.target_concurrency = max(initial_concurrency, min_concurrency)
+        if max_concurrency is not None:
+            self.target_concurrency = min(self.target_concurrency, max_concurrency)
         self.kv_high, self.kv_low = kv_high, kv_low
         self.gen_tok_high, self.gen_tok_low = gen_tok_high, gen_tok_low
         self.cooldown_s = cooldown_s
@@ -204,7 +207,8 @@ class AutoMantisController:
         return cls(
             min_concurrency=int(value("MIN_CONCURRENCY", "1")),
             max_concurrency=(max_concurrency if max_concurrency is not None else
-                             int(value("MAX_CONCURRENCY", "128"))),
+                             (int(value("MAX_CONCURRENCY", ""))
+                              if value("MAX_CONCURRENCY", "").strip() else None)),
             initial_concurrency=int(value("INITIAL_CONCURRENCY", "4")),
             kv_high=float(value("KV_HIGH", "0.85")),
             kv_low=float(value("KV_LOW", "0.75")),
@@ -290,11 +294,6 @@ class AutoMantisController:
         elif self._quiet_since is None:
             self._quiet_since = timestamp
         seconds_quiet = max(0.0, timestamp - self._quiet_since)
-        if (self._last_ceiling is not None and seconds_quiet >= self.ceiling_recovery_s
-                and timestamp - self._last_ceiling_raise_at >= self.ceiling_recovery_s):
-            self._last_ceiling += 1
-            self._last_ceiling_raise_at = timestamp
-
         probe_rate_increased = (
             self._probe_rate is not None and kv_rate > self._probe_rate + 1e-6
         )
@@ -314,16 +313,12 @@ class AutoMantisController:
             self.target_concurrency = max(
                 self.min_concurrency, 8, int(self.target_concurrency * 0.85)
             )
-            self._last_ceiling = max(8, self.target_concurrency - 2)
-            self._last_ceiling_raise_at = timestamp
             self._last_emergency_at = timestamp
             self._recovery_until = timestamp + self.recovery_cooldown_s
         elif kv_projected > self.kv_predictive_stop and not self._prediction_active:
             reason = "kv_predictive_high"
             decrease = 4 if kv_rate > 0.01 else 3 if kv_rate > 0.005 else 2
             self.target_concurrency -= decrease
-            self._last_ceiling = max(8, self.target_concurrency - 2)
-            self._last_ceiling_raise_at = timestamp
             self._prediction_active = True
             self._recovery_until = timestamp + self.recovery_cooldown_s
             self._last_pressure_at = timestamp
@@ -334,20 +329,12 @@ class AutoMantisController:
         elif probe_rate_increased:
             reason = "probe_reverted"
             self.target_concurrency -= 1
-            self._last_ceiling = max(8, self.target_concurrency - 2)
-            self._last_ceiling_raise_at = timestamp
             self._quiet_since = timestamp
             seconds_quiet = 0.0
         elif kv_projected < self.kv_predictive_low:
             if waiting == 0 and preempt_delta == 0 and has_previous_sample and timestamp >= self._recovery_until:
                 headroom = self.kv_target - kv_projected
                 step = 4 if headroom > 0.10 else 2 if headroom > 0.04 else 1
-                if self._last_ceiling is not None:
-                    fast_limit = max(8, self._last_ceiling - 2)
-                    if self.target_concurrency >= fast_limit:
-                        step = 1
-                    else:
-                        step = min(step, fast_limit - self.target_concurrency)
                 if step and timestamp - self._last_change_at >= self.cooldown_s:
                     reason = "kv_headroom_up"
                     self.target_concurrency += step
@@ -355,10 +342,7 @@ class AutoMantisController:
             if (waiting == 0 and preempt_delta == 0 and seconds_quiet >= self.quiet_probe_after_s
                     and kv_rate <= 0.005 and timestamp - self._last_probe_at >= self.quiet_probe_after_s
                     and self._prediction_active is False):
-                probe_limit = self.max_concurrency
-                if self._last_ceiling is not None:
-                    probe_limit = min(probe_limit, self._last_ceiling + 1)
-                if self.target_concurrency < probe_limit and timestamp >= self._recovery_until:
+                if (self.max_concurrency is None or self.target_concurrency < self.max_concurrency) and timestamp >= self._recovery_until:
                     reason = "micro_probe"
                     self.target_concurrency += 1
                     self._probe_rate = kv_rate
@@ -370,7 +354,9 @@ class AutoMantisController:
 
         self._was_waiting = waiting > 0
 
-        self.target_concurrency = min(self.max_concurrency, max(self.min_concurrency, self.target_concurrency))
+        self.target_concurrency = max(self.min_concurrency, self.target_concurrency)
+        if self.max_concurrency is not None:
+            self.target_concurrency = min(self.max_concurrency, self.target_concurrency)
         changed = self.target_concurrency != old
         if changed:
             self._last_change_at = timestamp

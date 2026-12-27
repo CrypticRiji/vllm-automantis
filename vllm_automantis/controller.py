@@ -1,0 +1,205 @@
+"""Small hysteresis controller driven by vLLM Prometheus metrics.
+
+The controller only recommends a target concurrency. Integrations should stop
+dispatching new work above that target and let already active requests finish.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Mapping, Optional
+import math
+import os
+import time
+
+
+@dataclass(frozen=True)
+class MetricsSample:
+    generation_tokens_total: float
+    num_preemptions_total: float
+    gpu_cache_usage_perc: float
+
+
+@dataclass(frozen=True)
+class ControlDecision:
+    changed: bool
+    old_target: int
+    target: int
+    reason: str
+    gen_tok_s: Optional[float]
+    preemptions_delta: float
+    kv_cache: float
+    stable_peak_tok_s: Optional[float]
+    gen_tok_high: Optional[float]
+    gen_tok_low: Optional[float]
+
+    def format_log(self) -> str:
+        rate = "n/a" if self.gen_tok_s is None else f"{self.gen_tok_s:.1f} tok/s"
+        return (f"AutoMantis {self.old_target} -> {self.target} ({self.reason}; "
+                f"gen={rate}, kv={self.kv_cache:.1%}, "
+                f"preemptions_delta={self.preemptions_delta:g})")
+
+
+def _metric_value(metrics: Mapping[str, float], *names: str) -> float:
+    for name in names:
+        if name in metrics:
+            return float(metrics[name])
+    raise KeyError(f"missing metric; expected one of: {', '.join(names)}")
+
+
+def _normalize_cache(value: float) -> float:
+    # vLLM releases/exporters have emitted either a fraction or percent.
+    if value > 1.0:
+        value /= 100.0
+    return min(1.0, max(0.0, value))
+
+
+def parse_prometheus(text: str) -> dict[str, float]:
+    """Parse scalar Prometheus samples, ignoring comments and labeled series.
+
+    For metrics with labels, values are summed (appropriate for the common
+    per-engine vLLM counters). Cache usage is averaged across reported series.
+    """
+    result: dict[str, list[float]] = {}
+    wanted = {
+        "vllm:generation_tokens_total": "generation_tokens_total",
+        "vllm:num_preemptions_total": "num_preemptions_total",
+        "vllm:preemptions_total": "num_preemptions_total",
+        "vllm:gpu_cache_usage_perc": "gpu_cache_usage_perc",
+        "vllm:kv_cache_usage_perc": "gpu_cache_usage_perc",
+    }
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, sep, raw = line.partition(" ")
+        if not sep:
+            continue
+        canonical = wanted.get(name.split("{", 1)[0])
+        if canonical is None:
+            continue
+        try:
+            result.setdefault(canonical, []).append(float(raw.split()[0]))
+        except (ValueError, IndexError):
+            continue
+    parsed: dict[str, float] = {}
+    for key, values in result.items():
+        parsed[key] = (sum(values) / len(values) if key == "gpu_cache_usage_perc" else sum(values))
+    return parsed
+
+
+class AutoMantisController:
+    """Recommend concurrency changes from KV pressure and vLLM counters.
+
+    ``GEN_TOK_HIGH`` and ``GEN_TOK_LOW`` are optional constructor values. Set
+    both to use fixed throughput limits; omit both to learn a stable peak and
+    derive 90%/78% hysteresis thresholds from it.
+    """
+
+    def __init__(self, *, min_concurrency: int = 1, max_concurrency: int = 32,
+                 initial_concurrency: int = 4, kv_high: float = 0.85,
+                 kv_low: float = 0.75, gen_tok_high: Optional[float] = None,
+                 gen_tok_low: Optional[float] = None, cooldown_s: float = 12.0,
+                 decrease_fast: int = 4, decrease_slow: int = 2,
+                 increase_step: int = 2, learned_high_ratio: float = 0.90,
+                 learned_low_ratio: float = 0.78):
+        if min_concurrency < 1 or max_concurrency < min_concurrency:
+            raise ValueError("concurrency bounds must satisfy 1 <= min <= max")
+        if (gen_tok_high is None) != (gen_tok_low is None):
+            raise ValueError("set both gen_tok_high and gen_tok_low, or neither")
+        if gen_tok_low is not None and gen_tok_high <= gen_tok_low:
+            raise ValueError("gen_tok_high must exceed gen_tok_low")
+        if not 0 <= kv_low < kv_high <= 1:
+            raise ValueError("cache thresholds must satisfy 0 <= low < high <= 1")
+        self.min_concurrency = min_concurrency
+        self.max_concurrency = max_concurrency
+        self.target_concurrency = min(max(initial_concurrency, min_concurrency), max_concurrency)
+        self.kv_high, self.kv_low = kv_high, kv_low
+        self.gen_tok_high, self.gen_tok_low = gen_tok_high, gen_tok_low
+        self.cooldown_s = cooldown_s
+        self.decrease_fast, self.decrease_slow = decrease_fast, decrease_slow
+        self.increase_step = increase_step
+        self.learned_high_ratio, self.learned_low_ratio = learned_high_ratio, learned_low_ratio
+        self.stable_peak_tok_s: Optional[float] = None
+        self._last_tokens: Optional[float] = None
+        self._last_preemptions: Optional[float] = None
+        self._last_time: Optional[float] = None
+        self._last_change_at = float("-inf")
+        self._pending_fast_reason: Optional[str] = None
+
+    @classmethod
+    def from_env(cls, *, prefix: str = "") -> "AutoMantisController":
+        """Build from common environment variables (all values are optional)."""
+        def value(name: str, default: str) -> str:
+            return os.getenv(prefix + name, default)
+
+        def optional_float(name: str) -> Optional[float]:
+            raw = os.getenv(prefix + name)
+            return None if raw is None or not raw.strip() else float(raw)
+
+        return cls(
+            min_concurrency=int(value("MIN_CONCURRENCY", "1")),
+            max_concurrency=int(value("MAX_CONCURRENCY", "32")),
+            initial_concurrency=int(value("INITIAL_CONCURRENCY", "4")),
+            kv_high=float(value("KV_HIGH", "0.85")),
+            kv_low=float(value("KV_LOW", "0.75")),
+            gen_tok_high=optional_float("GEN_TOK_HIGH"),
+            gen_tok_low=optional_float("GEN_TOK_LOW"),
+            cooldown_s=float(value("COOLDOWN_S", "12")),
+        )
+
+    def update_metrics(self, metrics: Mapping[str, float], *, now: Optional[float] = None) -> ControlDecision:
+        """Consume a parsed metric mapping and return the current decision."""
+        timestamp = time.monotonic() if now is None else now
+        tokens = _metric_value(metrics, "generation_tokens_total", "vllm:generation_tokens_total")
+        preemptions = _metric_value(metrics, "num_preemptions_total", "vllm:num_preemptions_total", "vllm:preemptions_total")
+        cache = _normalize_cache(_metric_value(metrics, "gpu_cache_usage_perc", "kv_cache_usage_perc", "vllm:gpu_cache_usage_perc", "vllm:kv_cache_usage_perc"))
+        gen_rate: Optional[float] = None
+        preempt_delta = 0.0
+        if self._last_time is not None and timestamp > self._last_time:
+            elapsed = timestamp - self._last_time
+            gen_rate = max(0.0, tokens - (self._last_tokens or 0.0)) / elapsed
+            preempt_delta = max(0.0, preemptions - (self._last_preemptions or 0.0))
+        self._last_tokens, self._last_preemptions, self._last_time = tokens, preemptions, timestamp
+
+        if gen_rate is not None and preempt_delta == 0 and cache < self.kv_high:
+            if self.stable_peak_tok_s is None or gen_rate > self.stable_peak_tok_s:
+                self.stable_peak_tok_s = gen_rate
+        high, low = self._thresholds()
+        old = self.target_concurrency
+        reason = "hold"
+        fast = preempt_delta > 0 or cache >= self.kv_high
+        if preempt_delta > 0:
+            self._pending_fast_reason = "preemptions"
+        elif cache >= self.kv_high:
+            self._pending_fast_reason = "kv_high"
+
+        cooldown_ready = timestamp - self._last_change_at >= self.cooldown_s
+        if cooldown_ready and self._pending_fast_reason:
+            reason = self._pending_fast_reason
+            self.target_concurrency -= self.decrease_fast
+            self._pending_fast_reason = None
+        elif cooldown_ready and high is not None and gen_rate is not None and gen_rate >= high:
+            reason = "gen_tok_high"
+            self.target_concurrency -= self.decrease_slow
+        elif (cooldown_ready and preempt_delta == 0 and cache <= self.kv_low
+              and low is not None and gen_rate is not None and gen_rate <= low):
+            reason = "stable_low_pressure"
+            self.target_concurrency += self.increase_step
+
+        self.target_concurrency = min(self.max_concurrency, max(self.min_concurrency, self.target_concurrency))
+        changed = self.target_concurrency != old
+        if changed:
+            self._last_change_at = timestamp
+        else:
+            reason = "hold"
+        return ControlDecision(changed, old, self.target_concurrency, reason, gen_rate,
+                               preempt_delta, cache, self.stable_peak_tok_s, high, low)
+
+    def _thresholds(self) -> tuple[Optional[float], Optional[float]]:
+        if self.gen_tok_high is not None:
+            return self.gen_tok_high, self.gen_tok_low
+        if self.stable_peak_tok_s is None or not math.isfinite(self.stable_peak_tok_s):
+            return None, None
+        return (self.stable_peak_tok_s * self.learned_high_ratio,
+                self.stable_peak_tok_s * self.learned_low_ratio)

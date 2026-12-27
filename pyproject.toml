@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-automantis"
+version = "0.1.0"
+description = "Hardware-agnostic hysteresis controller for adaptive vLLM worker concurrency"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+authors = [{name = "vllm-automantis contributors"}]
+dependencies = []
+
+[tool.setuptools]
+packages = ["vllm_automantis"]

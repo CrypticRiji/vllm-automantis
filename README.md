@@ -1,6 +1,6 @@
 # vLLM_automantis
 
-![vLLM_automantis Before and After](assets/vllm-automantis-before-after.gif)
+![vLLM_automantis Before and After](assets/Gemini_Generated_Gif_automantis.gif)
 
 Lightweight hysteresis-based concurrency controller for **vLLM** batch jobs.  
 Prevents **KV-cache thrashing** and **preemption storms** on mixed-length prompts — without wasting paid GPU time.
@@ -66,7 +66,7 @@ When both generation thresholds are set (for example `490` and `430` on the A100
 
 ## Assets
 
-The visual placeholder is `assets/vllm-automantis-before-after.gif`. Add the final GIF or PNG at this path when ready.
+Static version: [automantis.jpeg](assets/automantis.jpeg).
 
 ## License
 

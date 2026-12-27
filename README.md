@@ -22,9 +22,10 @@ When running large batch jobs (translations, summarization, synthetic data, bulk
 
 `vLLM_automantis` polls vLLM's local Prometheus `/metrics` endpoint and dynamically adjusts your worker's concurrency (`asyncio.Semaphore` / job limit) using a **hysteresis feedback loop**:
 
-- **Hard throttle (`-4` jobs):** when `preemptions_delta > 0` or `KV cache >= 85%`
+- **Emergency throttle:** on a new waiting queue, any new preemption, or `KV cache >= 92%`, cut the target to 75% and pause recovery for 25 seconds
+- **Pressure throttle (`-4` jobs):** when `KV cache >= 85%` but below 92%
 - **Soft throttle (`-2` jobs):** when generation throughput crosses its configured or learned high threshold
-- **Gentle scale-up (`+2` jobs):** only when `preemptions_delta == 0`, `KV cache <= 75%`, and generation throughput is below its low threshold
+- **Gentle scale-up (`+1` or `+2` jobs):** only with an empty queue, no new preemptions, and `KV cache < 75%` (`+2` below 65%, otherwise `+1`)
 - **Deadband (hold):** keep concurrency steady inside the sweet spot so the controller doesn't oscillate
 
 By default, throughput thresholds are learned from the highest observed stable rate, with high/low thresholds at 90%/78% of that peak. Cache pressure and preemptions remain the primary hardware-independent signals. No external API or runtime dependency is required; the controller is a small CPU-side loop beside vLLM.
@@ -76,7 +77,7 @@ with open(os.environ["VLLM_AUTOMANTIS_STATE_FILE"], encoding="utf-8") as state_f
     target_concurrency = json.load(state_file)["target_concurrency"]
 ```
 
-Both CLI modes accept `--interval` (seconds); `run` also accepts `--verbose` to print recommendations while the worker runs. Add `--aggressive` to either mode to ramp by `+6` while KV cache is below 65%, `+4` from 65% to below 75%, and `+2` from 75% to below 82%. At 82% the controller holds or throttles; preemption deltas and the 85% hard cache limit still trigger immediate pressure handling. Aggressive CLI mode defaults to `max_concurrency=96` when no `MAX_CONCURRENCY` environment value is set; override it with `--max-concurrency`. After cache stays below 70% for 10 seconds, the upshift cooldown drops to 2 seconds in aggressive mode (4 seconds otherwise). Without the flag, increases are 2 jobs per eligible poll below 75%.
+Both CLI modes accept `--interval` (seconds); `run` also accepts `--verbose` to print recommendations while the worker runs. Both modes default to `max_concurrency=42`; pass `--max-concurrency N` to override. `--aggressive` keeps the same safety guards and 42-job ceiling, with faster recovery only while cache is below 75%. The controller holds from 75% to 85%, cuts by four jobs at 85%, and at 92%, a new preemption, or a newly non-empty queue cuts the target to 75% and pauses scale-up for 25 seconds. A non-empty queue always blocks increases. Below 65% cache, eligible increases are two jobs; from 65% to below 75%, they are one job.
 
 ### MCP server
 
@@ -107,10 +108,10 @@ The class accepts matching keyword arguments, so applications can load environme
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `MIN_CONCURRENCY` | `1` | Lowest target |
-| `MAX_CONCURRENCY` | `32` (normal), `96` (`--aggressive`) | Highest target; CLI `--max-concurrency` overrides |
+| `MAX_CONCURRENCY` | `42` | Highest target; CLI `--max-concurrency` overrides |
 | `INITIAL_CONCURRENCY` | `4` | Starting target |
-| `KV_HIGH` | `0.85` | Throttle at or above this cache fraction |
-| `KV_LOW` | `0.75` | Allow scale-up at or below this cache fraction |
+| `KV_HIGH` | `0.85` | Begin pressure throttling at or above this cache fraction |
+| `KV_LOW` | `0.75` | Scale up only below this cache fraction and with no waiting requests |
 | `GEN_TOK_HIGH` | unset | Optional fixed throughput throttle threshold |
 | `GEN_TOK_LOW` | unset | Optional fixed throughput scale-up threshold; set together with high |
 | `COOLDOWN_S` | `12` | Minimum time between target changes |

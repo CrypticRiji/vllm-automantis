@@ -9,6 +9,6 @@ Use this package to adapt admission concurrency for a vLLM batch worker.
 5. On a lower target, stop admitting work until active jobs drain below the new target. Never cancel active requests just to enforce the target.
 6. Log `decision.format_log()` when `decision.changed` is true. Preserve controller state and the worker's own progress state across metric polls.
 
-For workers that cannot import Python, `vllm-automantis run --metrics-url URL --state-file PATH -- COMMAND` publishes the latest `target_concurrency` as JSON and exports the path in `VLLM_AUTOMANTIS_STATE_FILE`. `vllm-automantis monitor --json` is suitable for consuming recommendations from stdout. MCP clients can call the three tools in `vllm-automantis-mcp`.
+For workers that cannot import Python, `vllm-automantis run --metrics-url URL --state-file PATH -- COMMAND` publishes the latest `target_concurrency` as JSON and exports the path in `VLLM_AUTOMANTIS_STATE_FILE`. Add `--aggressive` to `monitor` or `run` to raise concurrency by 3–4 jobs per poll under 75% cache and shorten the upshift cooldown after cache remains below 70%. `vllm-automantis monitor --json` is suitable for consuming recommendations from stdout. MCP clients can call the three tools in `vllm-automantis-mcp`.
 
 Defaults are hardware-agnostic. Set `gen_tok_high` and `gen_tok_low` together for known limits, or leave both unset for learned thresholds. `examples/basic_async_worker.py` is the reference integration.

@@ -104,7 +104,11 @@ class AutoMantisController:
                  gen_tok_low: Optional[float] = None, cooldown_s: float = 12.0,
                  decrease_fast: int = 4, decrease_slow: int = 2,
                  increase_step: int = 2, learned_high_ratio: float = 0.90,
-                 learned_low_ratio: float = 0.78):
+                 learned_low_ratio: float = 0.78, aggressive: bool = False,
+                 stable_low_cache_s: float = 10.0,
+                 low_cache_cooldown_s: float = 4.0,
+                 aggressive_cooldown_s: float = 5.0,
+                 aggressive_low_cache_cooldown_s: float = 2.0):
         if min_concurrency < 1 or max_concurrency < min_concurrency:
             raise ValueError("concurrency bounds must satisfy 1 <= min <= max")
         if (gen_tok_high is None) != (gen_tok_low is None):
@@ -122,15 +126,21 @@ class AutoMantisController:
         self.decrease_fast, self.decrease_slow = decrease_fast, decrease_slow
         self.increase_step = increase_step
         self.learned_high_ratio, self.learned_low_ratio = learned_high_ratio, learned_low_ratio
+        self.aggressive = aggressive
+        self.stable_low_cache_s = stable_low_cache_s
+        self.low_cache_cooldown_s = low_cache_cooldown_s
+        self.aggressive_cooldown_s = aggressive_cooldown_s
+        self.aggressive_low_cache_cooldown_s = aggressive_low_cache_cooldown_s
         self.stable_peak_tok_s: Optional[float] = None
         self._last_tokens: Optional[float] = None
         self._last_preemptions: Optional[float] = None
         self._last_time: Optional[float] = None
         self._last_change_at = float("-inf")
         self._pending_fast_reason: Optional[str] = None
+        self._below_70_since: Optional[float] = None
 
     @classmethod
-    def from_env(cls, *, prefix: str = "") -> "AutoMantisController":
+    def from_env(cls, *, prefix: str = "", aggressive: bool = False) -> "AutoMantisController":
         """Build from common environment variables (all values are optional)."""
         def value(name: str, default: str) -> str:
             return os.getenv(prefix + name, default)
@@ -148,6 +158,7 @@ class AutoMantisController:
             gen_tok_high=optional_float("GEN_TOK_HIGH"),
             gen_tok_low=optional_float("GEN_TOK_LOW"),
             cooldown_s=float(value("COOLDOWN_S", "12")),
+            aggressive=aggressive,
         )
 
     def reset_calibration(self) -> None:
@@ -158,6 +169,7 @@ class AutoMantisController:
         self._last_time = None
         self._last_change_at = float("-inf")
         self._pending_fast_reason = None
+        self._below_70_since = None
 
     def update_metrics(self, metrics: Mapping[str, float], *, now: Optional[float] = None) -> ControlDecision:
         """Consume a parsed metric mapping and return the current decision."""
@@ -167,11 +179,17 @@ class AutoMantisController:
         cache = _normalize_cache(_metric_value(metrics, "gpu_cache_usage_perc", "kv_cache_usage_perc", "vllm:gpu_cache_usage_perc", "vllm:kv_cache_usage_perc"))
         gen_rate: Optional[float] = None
         preempt_delta = 0.0
-        if self._last_time is not None and timestamp > self._last_time:
+        has_previous_sample = self._last_time is not None and timestamp > self._last_time
+        if has_previous_sample:
             elapsed = timestamp - self._last_time
             gen_rate = max(0.0, tokens - (self._last_tokens or 0.0)) / elapsed
             preempt_delta = max(0.0, preemptions - (self._last_preemptions or 0.0))
         self._last_tokens, self._last_preemptions, self._last_time = tokens, preemptions, timestamp
+        if cache < 0.70:
+            if self._below_70_since is None:
+                self._below_70_since = timestamp
+        else:
+            self._below_70_since = None
 
         if gen_rate is not None and preempt_delta == 0 and cache < self.kv_high:
             if self.stable_peak_tok_s is None or gen_rate > self.stable_peak_tok_s:
@@ -179,24 +197,42 @@ class AutoMantisController:
         high, low = self._thresholds()
         old = self.target_concurrency
         reason = "hold"
-        fast = preempt_delta > 0 or cache >= self.kv_high
         if preempt_delta > 0:
             self._pending_fast_reason = "preemptions"
         elif cache >= self.kv_high:
             self._pending_fast_reason = "kv_high"
 
         cooldown_ready = timestamp - self._last_change_at >= self.cooldown_s
+        stable_below_70 = (
+            self._below_70_since is not None
+            and timestamp - self._below_70_since >= self.stable_low_cache_s
+        )
+        up_cooldown = self.cooldown_s
+        if stable_below_70:
+            up_cooldown = (self.aggressive_low_cache_cooldown_s if self.aggressive
+                           else self.low_cache_cooldown_s)
+        elif self.aggressive:
+            up_cooldown = self.aggressive_cooldown_s
+        up_cooldown_ready = timestamp - self._last_change_at >= up_cooldown
+
         if cooldown_ready and self._pending_fast_reason:
             reason = self._pending_fast_reason
             self.target_concurrency -= self.decrease_fast
             self._pending_fast_reason = None
-        elif cooldown_ready and high is not None and gen_rate is not None and gen_rate >= high:
+        elif (cooldown_ready and high is not None and gen_rate is not None
+              and gen_rate >= high and (not self.aggressive or cache >= self.kv_low)):
             reason = "gen_tok_high"
             self.target_concurrency -= self.decrease_slow
-        elif (cooldown_ready and preempt_delta == 0 and cache <= self.kv_low
-              and low is not None and gen_rate is not None and gen_rate <= low):
-            reason = "stable_low_pressure"
-            self.target_concurrency += self.increase_step
+        elif (has_previous_sample and up_cooldown_ready and preempt_delta == 0
+              and not self._pending_fast_reason and cache < self.kv_low):
+            if self.aggressive and cache < 0.70:
+                step = 4
+            elif self.aggressive:
+                step = 3
+            else:
+                step = self.increase_step
+            reason = "aggressive_low_cache" if self.aggressive else "low_cache"
+            self.target_concurrency += step
 
         self.target_concurrency = min(self.max_concurrency, max(self.min_concurrency, self.target_concurrency))
         changed = self.target_concurrency != old

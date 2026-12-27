@@ -76,7 +76,7 @@ with open(os.environ["VLLM_AUTOMANTIS_STATE_FILE"], encoding="utf-8") as state_f
     target_concurrency = json.load(state_file)["target_concurrency"]
 ```
 
-Both CLI modes accept `--interval` (seconds); `run` also accepts `--verbose` to print recommendations while the worker runs.
+Both CLI modes accept `--interval` (seconds); `run` also accepts `--verbose` to print recommendations while the worker runs. Add `--aggressive` to either mode to scale up by 3–4 jobs per poll while cache usage is below 75%; after cache stays below 70% for 10 seconds, the upshift cooldown drops to 2 seconds in aggressive mode (4 seconds otherwise). Without the flag, increases are 2 jobs per eligible poll.
 
 ### MCP server
 

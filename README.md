@@ -4,7 +4,7 @@
 
 | Python library | CLI | MCP server |
 | --- | --- | --- |
-| `AutoMantisController` in your Python worker | `vllm-automantis monitor` or `run` | `pip install "vllm-automantis[mcp]"`, then `vllm-automantis-mcp` |
+| Import `AutoMantisController` from a local checkout | `vllm-automantis monitor` or `run` from a local checkout | `pip install -e ".[mcp]"`, then `vllm-automantis-mcp` |
 
 Lightweight hysteresis-based concurrency controller for **vLLM** batch jobs.  
 Prevents **KV-cache thrashing** and **preemption storms** on mixed-length prompts — without wasting paid GPU time.
@@ -40,7 +40,7 @@ Empirical A100-SMX preset and observations from a live translation batch (these 
 
 ## Quickstart
 
-Install from a checkout with `python -m pip install -e .`, then use the controller to adjust how many new jobs are dispatched. Already active requests should be allowed to finish when the target decreases.
+From a local checkout, install with `python -m pip install -e .` (or install directly from GitHub with `python -m pip install "vllm-automantis @ git+https://github.com/CrypticRiji/vllm-automantis.git"`), then use the controller to adjust how many new jobs are dispatched. Already active requests should be allowed to finish when the target decreases.
 
 ```python
 from vllm_automantis import AutoMantisController
@@ -52,7 +52,13 @@ See [`examples/basic_async_worker.py`](examples/basic_async_worker.py) for a run
 
 ### CLI
 
-Install the base package to get the `vllm-automantis` command:
+Install the base package from a local checkout with `python -m pip install -e .`, or directly from GitHub with:
+
+```console
+python -m pip install "vllm-automantis @ git+https://github.com/CrypticRiji/vllm-automantis.git"
+```
+
+Then use the `vllm-automantis` command:
 
 ```console
 vllm-automantis monitor --metrics-url http://localhost:8000/metrics
@@ -72,14 +78,26 @@ Both CLI modes accept `--interval` (seconds); `run` also accepts `--verbose` to 
 
 ### MCP server
 
-Install the optional MCP extra and launch its stdio server:
+From a local checkout, install the optional MCP extra with either command:
 
 ```console
-python -m pip install "vllm-automantis[mcp]"
+python -m pip install ".[mcp]"
+python -m pip install -e ".[mcp]"
+```
+
+Or install the MCP extra directly from GitHub:
+
+```console
+python -m pip install "vllm-automantis[mcp] @ git+https://github.com/CrypticRiji/vllm-automantis.git"
+```
+
+Then launch its stdio server:
+
+```console
 vllm-automantis-mcp
 ```
 
-The server exposes `poll_vllm_metrics`, `get_concurrency_recommendation`, and `reset_calibration`. Set `VLLM_METRICS_URL` to change the default endpoint. Configure MCP clients (Codex, Copilot, Claude, Cursor, and others) to launch `vllm-automantis-mcp` as a stdio server.
+The plain PyPI command `python -m pip install "vllm-automantis[mcp]"` will work after a PyPI release; the package is not published there yet. The server exposes `poll_vllm_metrics`, `get_concurrency_recommendation`, and `reset_calibration`. Set `VLLM_METRICS_URL` to change the default endpoint. Configure MCP clients (Codex, Copilot, Claude, Cursor, and others) to launch `vllm-automantis-mcp` as a stdio server.
 
 ### Configuration
 

@@ -3,7 +3,7 @@
 Use this package to adapt admission concurrency for a vLLM batch worker.
 
 1. Pick an integration path: import the Python library, use the `vllm-automantis` CLI, or install the optional `mcp` extra and launch `vllm-automantis-mcp` over stdio.
-2. Install the package or vendor `vllm_automantis/controller.py`.
+2. Install from a local checkout with `pip install -e .` (base package), `pip install ".[mcp]"`, or `pip install -e ".[mcp]"`; alternatively install from GitHub with `pip install "vllm-automantis[mcp] @ git+https://github.com/CrypticRiji/vllm-automantis.git"`. Do not suggest the plain PyPI install until a PyPI release exists. The package can also be vendored from `vllm_automantis/controller.py`.
 3. Poll the worker's local Prometheus `/metrics` endpoint every 5–10 seconds. Feed the parsed `generation_tokens_total`, `num_preemptions_total`, and `gpu_cache_usage_perc` values to `AutoMantisController.update_metrics()`.
 4. Use `decision.target` as the maximum number of newly admitted jobs. A semaphore can cap overall resources; pair it with an admission gate because a normal semaphore's capacity cannot be resized safely.
 5. On a lower target, stop admitting work until active jobs drain below the new target. Never cancel active requests just to enforce the target.

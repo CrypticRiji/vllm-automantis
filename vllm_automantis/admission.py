@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import json
 import math
+from collections import deque
 from pathlib import Path
 import threading
 import time
 from typing import Optional
 from urllib.request import urlopen
 
-from .controller import parse_prometheus
+from .controller import DEFAULT_KV_PREDICTION_HORIZON_S, DEFAULT_POLL_INTERVAL_S, parse_prometheus
 
 
 class RequestAdmissionGate:
@@ -37,8 +38,8 @@ class RequestAdmissionGate:
                  metrics_url: str = "http://localhost:8000/metrics",
                  kv_cache_limit: float = 0.82,
                  kv_projected_limit: float = 0.84,
-                 projection_horizon_s: float = 6.0,
-                 poll_interval_s: float = 0.5,
+                 projection_horizon_s: float = DEFAULT_KV_PREDICTION_HORIZON_S,
+                 poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
                  min_start_interval_s: float = 1.0,
                  request_timeout_s: float = 5.0):
         if not 0 < kv_cache_limit <= 1 or not 0 < kv_projected_limit <= 1:
@@ -55,8 +56,7 @@ class RequestAdmissionGate:
         self.request_timeout_s = request_timeout_s
         self._lock = threading.Lock()
         self._last_admission = float("-inf")
-        self._last_kv: Optional[float] = None
-        self._last_kv_time: Optional[float] = None
+        self._kv_samples: deque[tuple[float, float]] = deque(maxlen=3)
 
     def _state(self) -> dict[str, object]:
         try:
@@ -81,17 +81,20 @@ class RequestAdmissionGate:
                     waiting = metrics.get("waiting_requests")
                     cache = metrics.get("gpu_cache_usage_perc")
                     now = time.monotonic()
-                    dt = now - self._last_kv_time if self._last_kv_time is not None else 0.0
-                    kv_rate = ((cache - self._last_kv) / dt
-                               if cache is not None and self._last_kv is not None and dt > 0 else 0.0)
+                    kv_rate = 0.0
+                    if cache is not None:
+                        self._kv_samples.append((now, cache))
+                        if len(self._kv_samples) >= 2:
+                            previous_time, previous_cache = self._kv_samples[0]
+                            dt = now - previous_time
+                            if dt > 0:
+                                kv_rate = (cache - previous_cache) / dt
                     local_projection = (cache + kv_rate * self.projection_horizon_s
                                         if cache is not None else float("inf"))
                     state_projection = state.get("kv_projected")
                     if not isinstance(state_projection, (int, float)) or not math.isfinite(state_projection):
                         state_projection = local_projection
                     kv_projected = max(local_projection, float(state_projection))
-                    if cache is not None:
-                        self._last_kv, self._last_kv_time = cache, now
                     if (target is not None and running is not None and waiting is not None
                             and cache is not None and math.isfinite(running)
                             and math.isfinite(waiting) and math.isfinite(cache)

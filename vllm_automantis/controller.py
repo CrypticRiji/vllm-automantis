@@ -7,10 +7,14 @@ dispatching new work above that target and let already active requests finish.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections import deque
 from typing import Mapping, Optional
 import math
 import os
 import time
+
+DEFAULT_POLL_INTERVAL_S = 1.0
+DEFAULT_KV_PREDICTION_HORIZON_S = 4.0
 
 
 @dataclass(frozen=True)
@@ -104,7 +108,7 @@ class AutoMantisController:
     derive 90%/78% hysteresis thresholds from it.
     """
 
-    def __init__(self, *, min_concurrency: int = 1, max_concurrency: int = 42,
+    def __init__(self, *, min_concurrency: int = 1, max_concurrency: int = 128,
                  initial_concurrency: int = 4, kv_high: float = 0.85,
                  kv_low: float = 0.75, gen_tok_high: Optional[float] = None,
                  gen_tok_low: Optional[float] = None, cooldown_s: float = 12.0,
@@ -119,7 +123,7 @@ class AutoMantisController:
                  emergency_cooldown_s: float = 20.0,
                  pressure_cooldown_s: float = 10.0,
                  recovery_cooldown_s: float = 25.0,
-                 kv_prediction_horizon_s: float = 6.0,
+                 kv_prediction_horizon_s: float = DEFAULT_KV_PREDICTION_HORIZON_S,
                  kv_target: float = 0.80,
                  kv_predictive_high: float = 0.83,
                  kv_predictive_stop: float = 0.84,
@@ -178,8 +182,7 @@ class AutoMantisController:
         self._last_pressure_at = float("-inf")
         self._recovery_until = float("-inf")
         self._was_waiting = False
-        self._last_kv: Optional[float] = None
-        self._last_kv_time: Optional[float] = None
+        self._kv_samples: deque[tuple[float, float]] = deque(maxlen=3)
         self._prediction_active = False
         self._quiet_since: Optional[float] = None
         self._last_ceiling: Optional[int] = None
@@ -201,7 +204,7 @@ class AutoMantisController:
         return cls(
             min_concurrency=int(value("MIN_CONCURRENCY", "1")),
             max_concurrency=(max_concurrency if max_concurrency is not None else
-                             int(value("MAX_CONCURRENCY", "42"))),
+                             int(value("MAX_CONCURRENCY", "128"))),
             initial_concurrency=int(value("INITIAL_CONCURRENCY", "4")),
             kv_high=float(value("KV_HIGH", "0.85")),
             kv_low=float(value("KV_LOW", "0.75")),
@@ -213,7 +216,7 @@ class AutoMantisController:
             emergency_cooldown_s=float(value("EMERGENCY_COOLDOWN_S", "20")),
             pressure_cooldown_s=float(value("PRESSURE_COOLDOWN_S", "10")),
             recovery_cooldown_s=float(value("RECOVERY_COOLDOWN_S", "25")),
-            kv_prediction_horizon_s=float(value("KV_PREDICTION_HORIZON_S", "6")),
+            kv_prediction_horizon_s=float(value("KV_PREDICTION_HORIZON_S", str(DEFAULT_KV_PREDICTION_HORIZON_S))),
             kv_target=float(value("KV_TARGET", "0.80")),
             kv_predictive_high=float(value("KV_PREDICTIVE_HIGH", "0.83")),
             kv_predictive_stop=float(value("KV_PREDICTIVE_STOP", "0.84")),
@@ -236,8 +239,7 @@ class AutoMantisController:
         self._last_pressure_at = float("-inf")
         self._recovery_until = float("-inf")
         self._was_waiting = False
-        self._last_kv = None
-        self._last_kv_time = None
+        self._kv_samples.clear()
         self._prediction_active = False
         self._quiet_since = None
         self._last_ceiling = None
@@ -252,9 +254,13 @@ class AutoMantisController:
         preemptions = _metric_value(metrics, "num_preemptions_total", "vllm:num_preemptions_total", "vllm:preemptions_total")
         cache = _normalize_cache(_metric_value(metrics, "gpu_cache_usage_perc", "kv_cache_usage_perc", "vllm:gpu_cache_usage_perc", "vllm:kv_cache_usage_perc"))
         waiting = max(0.0, float(metrics.get("waiting_requests", 0.0)))
-        kv_dt = timestamp - self._last_kv_time if self._last_kv_time is not None else 0.0
-        kv_rate = ((cache - self._last_kv) / kv_dt
-                   if self._last_kv is not None and kv_dt > 0 else 0.0)
+        self._kv_samples.append((timestamp, cache))
+        kv_rate = 0.0
+        if len(self._kv_samples) >= 2:
+            kv_prev_time, kv_prev = self._kv_samples[0]
+            kv_dt = timestamp - kv_prev_time
+            if kv_dt > 0:
+                kv_rate = (cache - kv_prev) / kv_dt
         kv_projected = cache + kv_rate * self.kv_prediction_horizon_s
         self._last_kv, self._last_kv_time = cache, timestamp
         if kv_projected <= self.kv_predictive_high:

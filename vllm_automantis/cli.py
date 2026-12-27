@@ -13,6 +13,7 @@ import time
 from urllib.request import urlopen
 
 from . import AutoMantisController, parse_prometheus
+from .controller import DEFAULT_POLL_INTERVAL_S
 
 
 def _read_metrics(url: str) -> dict[str, float]:
@@ -70,7 +71,7 @@ def _print_sample(payload: dict[str, object], *, json_mode: bool) -> None:
     requests_text = "n/a" if running is None or waiting is None else f"{running:g}/{waiting:g}"
     print(
         f"running/waiting={requests_text} | target={payload['target_concurrency']} | gen={rate_text} | "
-        f"KV={float(payload['kv_cache']):.1%} | "
+        f"KV={float(payload['kv_cache']):.1%} ({float(payload['kv_rate']):+.3%}/s) | "
         f"KV→={float(payload['kv_projected']):.1%} | "
         f"preemptionsΔ={payload['preemptions_delta']} | {payload['reason']}",
         flush=True,
@@ -146,21 +147,25 @@ def _parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="mode", required=True)
     monitor = subparsers.add_parser("monitor", help="print live metrics and recommended concurrency")
     monitor.add_argument("--metrics-url", default="http://localhost:8000/metrics")
-    monitor.add_argument("--interval", type=float, default=5.0, help="poll interval in seconds")
+    monitor.add_argument("--poll-interval", "--interval", dest="interval", type=float,
+                         default=float(os.getenv("POLL_INTERVAL_S", str(DEFAULT_POLL_INTERVAL_S))),
+                         help="metrics polling interval in seconds (default: 1.0)")
     monitor.add_argument("--json", action="store_true", help="emit one JSON object per poll")
     monitor.add_argument("--aggressive", action="store_true", help="use faster low-cache recovery with hard queue and KV guards")
     monitor.add_argument("--max-concurrency", type=int, default=None,
-                         help="override maximum concurrency (default: 42)")
+                         help="override maximum concurrency (default: 128)")
     monitor.set_defaults(handler=_monitor)
 
     run = subparsers.add_parser("run", help="run a worker and publish a live JSON state file")
     run.add_argument("--metrics-url", default="http://localhost:8000/metrics")
-    run.add_argument("--interval", type=float, default=5.0, help="poll interval in seconds")
+    run.add_argument("--poll-interval", "--interval", dest="interval", type=float,
+                     default=float(os.getenv("POLL_INTERVAL_S", str(DEFAULT_POLL_INTERVAL_S))),
+                     help="metrics polling interval in seconds (default: 1.0)")
     run.add_argument("--state-file", default="vllm-automantis-state.json", help="JSON path readable by the worker")
     run.add_argument("--verbose", action="store_true", help="also print recommendations to the terminal")
     run.add_argument("--aggressive", action="store_true", help="use faster low-cache recovery with hard queue and KV guards")
     run.add_argument("--max-concurrency", type=int, default=None,
-                     help="override maximum concurrency (default: 42)")
+                     help="override maximum concurrency (default: 128)")
     run.add_argument("command", nargs=argparse.REMAINDER, help="worker command after --")
     run.set_defaults(handler=_run)
     return parser

@@ -77,7 +77,24 @@ with open(os.environ["VLLM_AUTOMANTIS_STATE_FILE"], encoding="utf-8") as state_f
     target_concurrency = json.load(state_file)["target_concurrency"]
 ```
 
-Both CLI modes accept `--interval` (seconds); `run` also accepts `--verbose` to print recommendations while the worker runs. Both modes default to `max_concurrency=42`; pass `--max-concurrency N` to override. `--aggressive` keeps the same safety guards and 42-job ceiling, with faster recovery only while cache is below 75%. The controller holds from 75% to 85%, cuts by four jobs at 85%, and at 92%, a new preemption, or a newly non-empty queue cuts the target to 75% and pauses scale-up for 25 seconds. A non-empty queue always blocks increases. Below 65% cache, eligible increases are two jobs; from 65% to below 75%, they are one job.
+For request-by-request safety, call `RequestAdmissionGate.wait_until_open()` immediately before every POST to vLLM. It rereads the live metrics and target and waits unless running requests are below target, waiting is zero, and KV use is below 82%. Calls in one process are spaced by at least one second so a single scrape cannot authorize a burst. Existing requests are allowed to finish.
+
+```python
+import os
+from vllm_automantis import RequestAdmissionGate
+
+admission = RequestAdmissionGate(
+    state_file=os.environ["VLLM_AUTOMANTIS_STATE_FILE"],
+    metrics_url="http://127.0.0.1:8000/metrics",
+    kv_cache_limit=0.82,
+)
+
+def request_vllm(request):
+    admission.wait_until_open()  # before every new HTTP request
+    return send_request(request)
+```
+
+Both CLI modes accept `--interval` (seconds); `run` also accepts `--verbose` to print recommendations while the worker runs. Both modes default to `max_concurrency=42`; pass `--max-concurrency N` to override. For the current RunPod workload, start with `--max-concurrency 36`. `--aggressive` keeps the same safety guards and ceiling, with faster recovery only while cache is below 75%. The controller holds from 75% to 85%, cuts by four jobs at 85%, and at 92%, a new preemption, or a newly non-empty queue cuts the target to 75% and pauses scale-up for 25 seconds. A non-empty queue always blocks increases. Below 65% cache, eligible increases are two jobs; from 65% to below 75%, they are one job. Apply `RequestAdmissionGate` before each HTTP call to prevent a worker-side burst from filling vLLM's internal waiting queue.
 
 ### MCP server
 

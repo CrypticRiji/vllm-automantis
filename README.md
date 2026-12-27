@@ -97,7 +97,7 @@ Then launch its stdio server:
 vllm-automantis-mcp
 ```
 
-The plain PyPI command `python -m pip install "vllm-automantis[mcp]"` will work after a PyPI release; the package is not published there yet. The server exposes `poll_vllm_metrics`, `get_concurrency_recommendation`, and `reset_calibration`. Set `VLLM_METRICS_URL` to change the default endpoint. Configure MCP clients (Codex, Copilot, Claude, Cursor, and others) to launch `vllm-automantis-mcp` as a stdio server.
+After the first PyPI release, install with `python -m pip install "vllm-automantis[mcp]"`. Until then, use the local checkout or GitHub commands above. The server exposes `poll_vllm_metrics`, `get_concurrency_recommendation`, and `reset_calibration`. Set `VLLM_METRICS_URL` to change the default endpoint. Configure MCP clients (Codex, Copilot, Claude, Cursor, and others) to launch `vllm-automantis-mcp` as a stdio server.
 
 ### Configuration
 

@@ -1,10 +1,12 @@
 # vLLM_automantis
 
+[![PyPI](https://img.shields.io/pypi/v/vllm-automantis)](https://pypi.org/project/vllm-automantis/)
+
 ![vLLM_automantis Before and After](assets/Gemini_Generated_Gif_automantis.gif)
 
 | Python library | CLI | MCP server |
 | --- | --- | --- |
-| Import `AutoMantisController` from a local checkout | `vllm-automantis monitor` or `run` from a local checkout | `pip install -e ".[mcp]"`, then `vllm-automantis-mcp` |
+| `pip install "vllm-automantis"`, then import `AutoMantisController` | Install `vllm-automantis`, then run `vllm-automantis monitor` or `run` | `pip install "vllm-automantis[mcp]"`, then `vllm-automantis-mcp` |
 
 Lightweight hysteresis-based concurrency controller for **vLLM** batch jobs.  
 Prevents **KV-cache thrashing** and **preemption storms** on mixed-length prompts — without wasting paid GPU time.
@@ -40,7 +42,7 @@ Empirical A100-SMX preset and observations from a live translation batch (these 
 
 ## Quickstart
 
-From a local checkout, install with `python -m pip install -e .` (or install directly from GitHub with `python -m pip install "vllm-automantis @ git+https://github.com/CrypticRiji/vllm-automantis.git"`), then use the controller to adjust how many new jobs are dispatched. Already active requests should be allowed to finish when the target decreases.
+Install from PyPI with `python -m pip install "vllm-automantis"`, then use the controller to adjust how many new jobs are dispatched. For local development, use `python -m pip install -e .`; direct GitHub installation is also available with `python -m pip install "vllm-automantis @ git+https://github.com/CrypticRiji/vllm-automantis.git"`. Already active requests should be allowed to finish when the target decreases.
 
 ```python
 from vllm_automantis import AutoMantisController
@@ -52,13 +54,13 @@ See [`examples/basic_async_worker.py`](examples/basic_async_worker.py) for a run
 
 ### CLI
 
-Install the base package from a local checkout with `python -m pip install -e .`, or directly from GitHub with:
+Install the base package from PyPI:
 
 ```console
-python -m pip install "vllm-automantis @ git+https://github.com/CrypticRiji/vllm-automantis.git"
+python -m pip install "vllm-automantis"
 ```
 
-Then use the `vllm-automantis` command:
+For local development or a checkout, use `python -m pip install -e .`; the GitHub source can also be installed directly with `python -m pip install "vllm-automantis @ git+https://github.com/CrypticRiji/vllm-automantis.git"`. Then use the `vllm-automantis` command:
 
 ```console
 vllm-automantis monitor --metrics-url http://localhost:8000/metrics
@@ -78,14 +80,13 @@ Both CLI modes accept `--interval` (seconds); `run` also accepts `--verbose` to 
 
 ### MCP server
 
-From a local checkout, install the optional MCP extra with either command:
+Install the MCP extra from PyPI:
 
 ```console
-python -m pip install ".[mcp]"
-python -m pip install -e ".[mcp]"
+python -m pip install "vllm-automantis[mcp]"
 ```
 
-Or install the MCP extra directly from GitHub:
+For a local checkout or development, use either `python -m pip install ".[mcp]"` or `python -m pip install -e ".[mcp]"`. The MCP extra can also be installed directly from GitHub:
 
 ```console
 python -m pip install "vllm-automantis[mcp] @ git+https://github.com/CrypticRiji/vllm-automantis.git"
@@ -97,7 +98,7 @@ Then launch its stdio server:
 vllm-automantis-mcp
 ```
 
-After the first PyPI release, install with `python -m pip install "vllm-automantis[mcp]"`. Until then, use the local checkout or GitHub commands above. The server exposes `poll_vllm_metrics`, `get_concurrency_recommendation`, and `reset_calibration`. Set `VLLM_METRICS_URL` to change the default endpoint. Configure MCP clients (Codex, Copilot, Claude, Cursor, and others) to launch `vllm-automantis-mcp` as a stdio server.
+The server exposes `poll_vllm_metrics`, `get_concurrency_recommendation`, and `reset_calibration`. Set `VLLM_METRICS_URL` to change the default endpoint. Configure MCP clients (Codex, Copilot, Claude, Cursor, and others) to launch `vllm-automantis-mcp` as a stdio server.
 
 ### Configuration
 

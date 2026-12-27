@@ -76,7 +76,7 @@ with open(os.environ["VLLM_AUTOMANTIS_STATE_FILE"], encoding="utf-8") as state_f
     target_concurrency = json.load(state_file)["target_concurrency"]
 ```
 
-Both CLI modes accept `--interval` (seconds); `run` also accepts `--verbose` to print recommendations while the worker runs. Add `--aggressive` to either mode to scale up by 3–4 jobs per poll while cache usage is below 75%; after cache stays below 70% for 10 seconds, the upshift cooldown drops to 2 seconds in aggressive mode (4 seconds otherwise). Without the flag, increases are 2 jobs per eligible poll.
+Both CLI modes accept `--interval` (seconds); `run` also accepts `--verbose` to print recommendations while the worker runs. Add `--aggressive` to either mode to ramp by `+6` while KV cache is below 65%, `+4` from 65% to below 75%, and `+2` from 75% to below 82%. At 82% the controller holds or throttles; preemption deltas and the 85% hard cache limit still trigger immediate pressure handling. Aggressive CLI mode defaults to `max_concurrency=96` when no `MAX_CONCURRENCY` environment value is set; override it with `--max-concurrency`. After cache stays below 70% for 10 seconds, the upshift cooldown drops to 2 seconds in aggressive mode (4 seconds otherwise). Without the flag, increases are 2 jobs per eligible poll below 75%.
 
 ### MCP server
 
@@ -107,7 +107,7 @@ The class accepts matching keyword arguments, so applications can load environme
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `MIN_CONCURRENCY` | `1` | Lowest target |
-| `MAX_CONCURRENCY` | `32` | Highest target |
+| `MAX_CONCURRENCY` | `32` (normal), `96` (`--aggressive`) | Highest target; CLI `--max-concurrency` overrides |
 | `INITIAL_CONCURRENCY` | `4` | Starting target |
 | `KV_HIGH` | `0.85` | Throttle at or above this cache fraction |
 | `KV_LOW` | `0.75` | Allow scale-up at or below this cache fraction |

@@ -73,7 +73,7 @@ def _print_sample(payload: dict[str, object], *, json_mode: bool) -> None:
 
 
 def _monitor(args: argparse.Namespace) -> int:
-    controller = AutoMantisController.from_env(aggressive=args.aggressive)
+    controller = AutoMantisController.from_env(aggressive=args.aggressive, max_concurrency=args.max_concurrency)
     while True:
         try:
             _print_sample(_sample(controller, args.metrics_url), json_mode=args.json)
@@ -92,7 +92,7 @@ def _run(args: argparse.Namespace) -> int:
     if not command:
         raise SystemExit("run requires a command after --, e.g. vllm-automantis run --metrics-url URL -- python worker.py")
 
-    controller = AutoMantisController.from_env(aggressive=args.aggressive)
+    controller = AutoMantisController.from_env(aggressive=args.aggressive, max_concurrency=args.max_concurrency)
     state_file = Path(args.state_file).expanduser().resolve()
     child_env = os.environ.copy()
     child_env["VLLM_AUTOMANTIS_STATE_FILE"] = str(state_file)
@@ -143,7 +143,9 @@ def _parser() -> argparse.ArgumentParser:
     monitor.add_argument("--metrics-url", default="http://localhost:8000/metrics")
     monitor.add_argument("--interval", type=float, default=5.0, help="poll interval in seconds")
     monitor.add_argument("--json", action="store_true", help="emit one JSON object per poll")
-    monitor.add_argument("--aggressive", action="store_true", help="increase faster when KV cache has spare capacity")
+    monitor.add_argument("--aggressive", action="store_true", help="ramp by +6/+4/+2 up to 82% KV cache")
+    monitor.add_argument("--max-concurrency", type=int, default=None,
+                         help="override maximum concurrency (aggressive default: 96)")
     monitor.set_defaults(handler=_monitor)
 
     run = subparsers.add_parser("run", help="run a worker and publish a live JSON state file")
@@ -151,7 +153,9 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--interval", type=float, default=5.0, help="poll interval in seconds")
     run.add_argument("--state-file", default="vllm-automantis-state.json", help="JSON path readable by the worker")
     run.add_argument("--verbose", action="store_true", help="also print recommendations to the terminal")
-    run.add_argument("--aggressive", action="store_true", help="increase faster when KV cache has spare capacity")
+    run.add_argument("--aggressive", action="store_true", help="ramp by +6/+4/+2 up to 82% KV cache")
+    run.add_argument("--max-concurrency", type=int, default=None,
+                     help="override maximum concurrency (aggressive default: 96)")
     run.add_argument("command", nargs=argparse.REMAINDER, help="worker command after --")
     run.set_defaults(handler=_run)
     return parser

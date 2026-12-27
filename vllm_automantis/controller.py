@@ -34,13 +34,16 @@ class ControlDecision:
     gen_tok_low: Optional[float]
     kv_rate: float = 0.0
     kv_projected: float = 0.0
+    last_ceiling: Optional[int] = None
+    seconds_quiet: float = 0.0
 
     def format_log(self) -> str:
         rate = "n/a" if self.gen_tok_s is None else f"{self.gen_tok_s:.1f} tok/s"
         return (f"AutoMantis {self.old_target} -> {self.target} ({self.reason}; "
                 f"gen={rate}, kv={self.kv_cache:.1%}, "
                 f"preemptions_delta={self.preemptions_delta:g}, "
-                f"kv_projected={self.kv_projected:.1%}, kv_rate={self.kv_rate:+.3%}/s)")
+                f"kv_projected={self.kv_projected:.1%}, kv_rate={self.kv_rate:+.3%}/s, "
+                f"ceiling={self.last_ceiling}, quiet={self.seconds_quiet:.0f}s)")
 
 
 def _metric_value(metrics: Mapping[str, float], *names: str) -> float:
@@ -117,9 +120,13 @@ class AutoMantisController:
                  pressure_cooldown_s: float = 10.0,
                  recovery_cooldown_s: float = 25.0,
                  kv_prediction_horizon_s: float = 6.0,
+                 kv_target: float = 0.80,
                  kv_predictive_high: float = 0.83,
+                 kv_predictive_stop: float = 0.84,
                  kv_predictive_low: float = 0.77,
-                 kv_predictive_very_low: float = 0.70):
+                 kv_predictive_very_low: float = 0.70,
+                 quiet_probe_after_s: float = 10.0,
+                 ceiling_recovery_s: float = 60.0):
         if min_concurrency < 1 or max_concurrency < min_concurrency:
             raise ValueError("concurrency bounds must satisfy 1 <= min <= max")
         if (gen_tok_high is None) != (gen_tok_low is None):
@@ -131,7 +138,8 @@ class AutoMantisController:
         if not kv_low < aggressive_kv_high <= 1:
             raise ValueError("aggressive_kv_high must be above kv_low and at most 1")
         if (kv_prediction_horizon_s <= 0 or not 0 <= kv_predictive_very_low
-                < kv_predictive_low < kv_predictive_high <= 1):
+                < kv_predictive_low <= kv_target <= kv_predictive_high
+                < kv_predictive_stop <= 1 or quiet_probe_after_s < 0 or ceiling_recovery_s <= 0):
             raise ValueError("invalid predictive KV horizon or thresholds")
         self.min_concurrency = min_concurrency
         self.max_concurrency = max_concurrency
@@ -152,9 +160,13 @@ class AutoMantisController:
         self.pressure_cooldown_s = pressure_cooldown_s
         self.recovery_cooldown_s = recovery_cooldown_s
         self.kv_prediction_horizon_s = kv_prediction_horizon_s
+        self.kv_target = kv_target
         self.kv_predictive_high = kv_predictive_high
+        self.kv_predictive_stop = kv_predictive_stop
         self.kv_predictive_low = kv_predictive_low
         self.kv_predictive_very_low = kv_predictive_very_low
+        self.quiet_probe_after_s = quiet_probe_after_s
+        self.ceiling_recovery_s = ceiling_recovery_s
         self.stable_peak_tok_s: Optional[float] = None
         self._last_tokens: Optional[float] = None
         self._last_preemptions: Optional[float] = None
@@ -169,6 +181,11 @@ class AutoMantisController:
         self._last_kv: Optional[float] = None
         self._last_kv_time: Optional[float] = None
         self._prediction_active = False
+        self._quiet_since: Optional[float] = None
+        self._last_ceiling: Optional[int] = None
+        self._last_ceiling_raise_at = float("-inf")
+        self._last_probe_at = float("-inf")
+        self._probe_rate: Optional[float] = None
 
     @classmethod
     def from_env(cls, *, prefix: str = "", aggressive: bool = False,
@@ -197,9 +214,13 @@ class AutoMantisController:
             pressure_cooldown_s=float(value("PRESSURE_COOLDOWN_S", "10")),
             recovery_cooldown_s=float(value("RECOVERY_COOLDOWN_S", "25")),
             kv_prediction_horizon_s=float(value("KV_PREDICTION_HORIZON_S", "6")),
+            kv_target=float(value("KV_TARGET", "0.80")),
             kv_predictive_high=float(value("KV_PREDICTIVE_HIGH", "0.83")),
+            kv_predictive_stop=float(value("KV_PREDICTIVE_STOP", "0.84")),
             kv_predictive_low=float(value("KV_PREDICTIVE_LOW", "0.77")),
             kv_predictive_very_low=float(value("KV_PREDICTIVE_VERY_LOW", "0.70")),
+            quiet_probe_after_s=float(value("QUIET_PROBE_AFTER_S", "10")),
+            ceiling_recovery_s=float(value("CEILING_RECOVERY_S", "60")),
         )
 
     def reset_calibration(self) -> None:
@@ -218,6 +239,11 @@ class AutoMantisController:
         self._last_kv = None
         self._last_kv_time = None
         self._prediction_active = False
+        self._quiet_since = None
+        self._last_ceiling = None
+        self._last_ceiling_raise_at = float("-inf")
+        self._last_probe_at = float("-inf")
+        self._probe_rate = None
 
     def update_metrics(self, metrics: Mapping[str, float], *, now: Optional[float] = None) -> ControlDecision:
         """Consume a parsed metric mapping and return the current decision."""
@@ -231,6 +257,8 @@ class AutoMantisController:
                    if self._last_kv is not None and kv_dt > 0 else 0.0)
         kv_projected = cache + kv_rate * self.kv_prediction_horizon_s
         self._last_kv, self._last_kv_time = cache, timestamp
+        if kv_projected <= self.kv_predictive_high:
+            self._prediction_active = False
         gen_rate: Optional[float] = None
         preempt_delta = 0.0
         has_previous_sample = self._last_time is not None and timestamp > self._last_time
@@ -251,6 +279,21 @@ class AutoMantisController:
         high, low = self._thresholds()
         old = self.target_concurrency
         reason = "hold"
+        if waiting > 0 or preempt_delta > 0:
+            self._quiet_since = timestamp
+        elif self._quiet_since is None:
+            self._quiet_since = timestamp
+        seconds_quiet = max(0.0, timestamp - self._quiet_since)
+        if (self._last_ceiling is not None and seconds_quiet >= self.ceiling_recovery_s
+                and timestamp - self._last_ceiling_raise_at >= self.ceiling_recovery_s):
+            self._last_ceiling += 1
+            self._last_ceiling_raise_at = timestamp
+
+        probe_rate_increased = (
+            self._probe_rate is not None and kv_rate > self._probe_rate + 1e-6
+        )
+        if self._probe_rate is not None:
+            self._probe_rate = None
         emergency = waiting > 0 or preempt_delta > 0
         emergency_reason = "preemptions" if preempt_delta > 0 else "queue_waiting"
         # A waiting queue is an episode: cut once on entry, then keep the
@@ -263,29 +306,61 @@ class AutoMantisController:
                 preempt_delta > 0 or timestamp - self._last_emergency_at >= self.emergency_cooldown_s):
             reason = emergency_reason
             self.target_concurrency = max(
-                self.min_concurrency, int(self.target_concurrency * 0.75)
+                self.min_concurrency, 8, int(self.target_concurrency * 0.85)
             )
+            self._last_ceiling = max(8, self.target_concurrency - 2)
+            self._last_ceiling_raise_at = timestamp
             self._last_emergency_at = timestamp
             self._recovery_until = timestamp + self.recovery_cooldown_s
-        elif kv_projected > self.kv_predictive_high and not self._prediction_active:
+        elif kv_projected > self.kv_predictive_stop and not self._prediction_active:
             reason = "kv_predictive_high"
-            self.target_concurrency -= 4
+            decrease = 4 if kv_rate > 0.01 else 3 if kv_rate > 0.005 else 2
+            self.target_concurrency -= decrease
+            self._last_ceiling = max(8, self.target_concurrency - 2)
+            self._last_ceiling_raise_at = timestamp
             self._prediction_active = True
             self._recovery_until = timestamp + self.recovery_cooldown_s
             self._last_pressure_at = timestamp
-        elif kv_projected > self.kv_predictive_high:
+            self._quiet_since = timestamp
+            seconds_quiet = 0.0
+        elif kv_projected > self.kv_predictive_stop:
             reason = "kv_predictive_hold"
-        elif kv_projected <= self.kv_predictive_low:
-            self._prediction_active = False
-            if waiting == 0 and preempt_delta == 0:
-                if has_previous_sample and timestamp >= self._recovery_until:
-                    step = (4 if kv_projected < self.kv_predictive_very_low
-                            else 2 if kv_projected < self.kv_predictive_low else 0)
-                    if step and timestamp - self._last_change_at >= self.cooldown_s:
-                        reason = "kv_predictive_low"
-                        self.target_concurrency += step
-        elif self.kv_predictive_low < kv_projected <= self.kv_predictive_high:
-            reason = "kv_predictive_deadband"
+        elif probe_rate_increased:
+            reason = "probe_reverted"
+            self.target_concurrency -= 1
+            self._last_ceiling = max(8, self.target_concurrency - 2)
+            self._last_ceiling_raise_at = timestamp
+            self._quiet_since = timestamp
+            seconds_quiet = 0.0
+        elif kv_projected < self.kv_predictive_low:
+            if waiting == 0 and preempt_delta == 0 and has_previous_sample and timestamp >= self._recovery_until:
+                headroom = self.kv_target - kv_projected
+                step = 4 if headroom > 0.10 else 2 if headroom > 0.04 else 1
+                if self._last_ceiling is not None:
+                    fast_limit = max(8, self._last_ceiling - 2)
+                    if self.target_concurrency >= fast_limit:
+                        step = 1
+                    else:
+                        step = min(step, fast_limit - self.target_concurrency)
+                if step and timestamp - self._last_change_at >= self.cooldown_s:
+                    reason = "kv_headroom_up"
+                    self.target_concurrency += step
+        elif self.kv_predictive_low <= kv_projected <= self.kv_predictive_high:
+            if (waiting == 0 and preempt_delta == 0 and seconds_quiet >= self.quiet_probe_after_s
+                    and kv_rate <= 0.005 and timestamp - self._last_probe_at >= self.quiet_probe_after_s
+                    and self._prediction_active is False):
+                probe_limit = self.max_concurrency
+                if self._last_ceiling is not None:
+                    probe_limit = min(probe_limit, self._last_ceiling + 1)
+                if self.target_concurrency < probe_limit and timestamp >= self._recovery_until:
+                    reason = "micro_probe"
+                    self.target_concurrency += 1
+                    self._probe_rate = kv_rate
+                    self._last_probe_at = timestamp
+            else:
+                reason = "kv_target_band"
+        else:
+            reason = "kv_transition_band"
 
         self._was_waiting = waiting > 0
 
@@ -297,7 +372,7 @@ class AutoMantisController:
             reason = "hold"
         return ControlDecision(changed, old, self.target_concurrency, reason, gen_rate,
                                preempt_delta, cache, self.stable_peak_tok_s, high, low,
-                               kv_rate, kv_projected)
+                               kv_rate, kv_projected, self._last_ceiling, seconds_quiet)
 
     def _thresholds(self) -> tuple[Optional[float], Optional[float]]:
         if self.gen_tok_high is not None:

@@ -22,10 +22,11 @@ When running large batch jobs (translations, summarization, synthetic data, bulk
 
 `vLLM_automantis` polls vLLM's local Prometheus `/metrics` endpoint and dynamically adjusts your worker's concurrency (`asyncio.Semaphore` / job limit) using a **hysteresis feedback loop**:
 
-- **Predictive throttle (`-4` jobs):** when the six-second KV projection exceeds 83%, close request admission and pause recovery for 25 seconds
-- **Emergency throttle:** on a new waiting queue or any new preemption, cut the target to 75% and pause recovery for 25 seconds
-- **Predictive scale-up (`+4` / `+2` jobs):** only with an empty queue, no new preemptions, and projected KV below 77% (`+4` below 70%, otherwise `+2`)
-- **Deadband (hold):** keep concurrency steady when projected KV is 77–83% so the controller doesn't oscillate
+- **Predictive throttle (`-2` to `-4` jobs):** when the six-second KV projection exceeds 84%, close request admission and reduce more when KV is rising faster
+- **Emergency throttle:** on a new waiting queue or any new preemption, cut the target to 85% (minimum 8), record a ceiling, and pause recovery for 25 seconds
+- **Predictive scale-up (`+4` / `+2` / `+1` jobs):** when projected KV headroom is above 10% / 4%, with an empty queue and no new preemptions
+- **Micro-probe (`+1` job):** after 10 quiet seconds in the 77–83% band when KV slope is at most 0.005/s; revert the slot if the slope rises
+- **Deadband (hold):** keep concurrency steady around the 80% target so the controller doesn't oscillate
 
 Generation throughput and optional learned thresholds remain available in the decision metadata. Admission and concurrency changes use the projected KV band and preemption/queue signals. No external API or runtime dependency is required; the controller is a small CPU-side loop beside vLLM.
 
@@ -86,7 +87,7 @@ admission = RequestAdmissionGate(
     state_file=os.environ["VLLM_AUTOMANTIS_STATE_FILE"],
     metrics_url="http://127.0.0.1:8000/metrics",
     kv_cache_limit=0.82,
-    kv_projected_limit=0.83,
+    kv_projected_limit=0.84,
     projection_horizon_s=6.0,
 )
 
@@ -95,7 +96,7 @@ def request_vllm(request):
     return send_request(request)
 ```
 
-Both CLI modes accept `--interval` (seconds); `run` also accepts `--verbose` to print recommendations while the worker runs. Both modes default to `max_concurrency=42`; pass `--max-concurrency N` to override. The KV predictor uses a six-second horizon by default, configurable with `KV_PREDICTION_HORIZON_S`. When projected KV exceeds 83%, the target drops by four and the client gate closes. The controller holds in the 77–83% projected band and scales up below 77% (+4 below 70%, otherwise +2) when the queue is empty and no preemption delta occurred. A fresh waiting queue or preemption still causes the immediate 75% emergency reduction. Apply `RequestAdmissionGate` before each HTTP call; it also closes on current KV at 82%.
+Both CLI modes accept `--interval` (seconds); `run` also accepts `--verbose` to print recommendations while the worker runs. Both modes default to `max_concurrency=42`; pass `--max-concurrency N` to override. The KV predictor uses a six-second horizon by default, configurable with `KV_PREDICTION_HORIZON_S`. When projected KV exceeds 84%, the target drops by two to four slots according to the slope and the client gate closes. The controller holds in the 77–83% target band, uses +4/+2/+1 below it according to headroom, and tries +1 micro-probes in-band after 10 quiet seconds. A new waiting queue or preemption cuts target to 85% of its prior value (minimum 8) and records a dynamic ceiling. Apply `RequestAdmissionGate` before each HTTP call; it also closes on current KV at 82% and projected KV above 84%.
 
 ### MCP server
 
@@ -129,9 +130,13 @@ The class accepts matching keyword arguments, so applications can load environme
 | `MAX_CONCURRENCY` | `42` | Highest target; CLI `--max-concurrency` overrides |
 | `INITIAL_CONCURRENCY` | `4` | Starting target |
 | `KV_PREDICTION_HORIZON_S` | `6` | Seconds ahead for the KV projection |
-| `KV_PREDICTIVE_HIGH` | `0.83` | Predictive throttle threshold; subtract four and close admission above it |
-| `KV_PREDICTIVE_LOW` | `0.77` | Lower edge of the hold band |
-| `KV_PREDICTIVE_VERY_LOW` | `0.70` | Below this projected cache, increase by four instead of two |
+| `KV_TARGET` | `0.80` | Desired KV-cache operating point |
+| `KV_PREDICTIVE_HIGH` | `0.83` | Upper edge of the target band |
+| `KV_PREDICTIVE_STOP` | `0.84` | Predictive throttle and gate-close threshold |
+| `KV_PREDICTIVE_LOW` | `0.77` | Lower edge of the target band |
+| `KV_PREDICTIVE_VERY_LOW` | `0.70` | Projected cache below this uses a +4 step |
+| `QUIET_PROBE_AFTER_S` | `10` | Minimum quiet interval before an in-band probe |
+| `CEILING_RECOVERY_S` | `60` | Quiet interval before raising the learned ceiling by one |
 | `KV_HIGH` / `KV_LOW` | legacy values | Retained for compatibility and calibration metadata |
 | `GEN_TOK_HIGH` | unset | Optional legacy threshold retained in decision metadata |
 | `GEN_TOK_LOW` | unset | Optional legacy threshold retained in decision metadata; set together with high |

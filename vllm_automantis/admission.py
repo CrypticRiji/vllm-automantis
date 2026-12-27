@@ -36,7 +36,7 @@ class RequestAdmissionGate:
     def __init__(self, *, state_file: str | Path,
                  metrics_url: str = "http://localhost:8000/metrics",
                  kv_cache_limit: float = 0.82,
-                 kv_projected_limit: float = 0.83,
+                 kv_projected_limit: float = 0.84,
                  projection_horizon_s: float = 6.0,
                  poll_interval_s: float = 0.5,
                  min_start_interval_s: float = 1.0,

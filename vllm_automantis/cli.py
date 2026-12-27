@@ -36,6 +36,8 @@ def _sample(controller: AutoMantisController, url: str) -> dict[str, object]:
         "kv_cache": decision.kv_cache,
         "kv_rate": decision.kv_rate,
         "kv_projected": decision.kv_projected,
+        "last_ceiling": decision.last_ceiling,
+        "seconds_quiet": decision.seconds_quiet,
         "stable_peak_tok_s": decision.stable_peak_tok_s,
         "gen_tok_high": decision.gen_tok_high,
         "gen_tok_low": decision.gen_tok_low,

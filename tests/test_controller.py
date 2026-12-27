@@ -21,7 +21,7 @@ vllm:gpu_cache_usage_perc 72.5
         d = ctl.update_metrics({"generation_tokens_total": 0, "num_preemptions_total": 0,
                                 "gpu_cache_usage_perc": .86}, now=1)
         self.assertTrue(d.changed)
-        self.assertEqual(d.target, 16)
+        self.assertEqual(d.target, 18)
         self.assertEqual(d.reason, "kv_predictive_high")
         self.assertAlmostEqual(d.kv_projected, .86)
 
@@ -32,7 +32,7 @@ vllm:gpu_cache_usage_perc 72.5
         d = ctl.update_metrics({"generation_tokens_total": 10, "num_preemptions_total": 5,
                                 "gpu_cache_usage_perc": .4}, now=2)
         self.assertEqual(d.preemptions_delta, 1)
-        self.assertEqual(d.target, 15)
+        self.assertEqual(d.target, 17)
 
     def test_recovery_cooldown_blocks_scale_up_after_emergency(self):
         ctl = AutoMantisController(initial_concurrency=20, cooldown_s=10)
@@ -42,7 +42,7 @@ vllm:gpu_cache_usage_perc 72.5
                             "gpu_cache_usage_perc": .5}, now=2)
         d = ctl.update_metrics({"generation_tokens_total": 3, "num_preemptions_total": 1,
                                 "gpu_cache_usage_perc": .5}, now=12)
-        self.assertEqual(d.target, 12)
+        self.assertEqual(d.target, 15)
         self.assertEqual(d.reason, "hold")
 
     def test_fixed_generation_thresholds(self):
@@ -52,7 +52,7 @@ vllm:gpu_cache_usage_perc 72.5
                             "gpu_cache_usage_perc": .5}, now=0)
         d = ctl.update_metrics({"generation_tokens_total": 500, "num_preemptions_total": 0,
                                 "gpu_cache_usage_perc": .5}, now=1)
-        self.assertEqual(d.target, 12)
+        self.assertEqual(d.target, 14)
         self.assertEqual(d.gen_tok_high, 490)
 
     def test_learned_thresholds(self):

@@ -151,7 +151,12 @@ def _parser() -> argparse.ArgumentParser:
                          default=float(os.getenv("POLL_INTERVAL_S", str(DEFAULT_POLL_INTERVAL_S))),
                          help="metrics polling interval in seconds (default: 1.0)")
     monitor.add_argument("--json", action="store_true", help="emit one JSON object per poll")
-    monitor.add_argument("--aggressive", action="store_true", help="use faster low-cache recovery with hard queue and KV guards")
+    monitor_profile = monitor.add_mutually_exclusive_group()
+    monitor_profile.add_argument("--aggressive", dest="aggressive", action="store_true",
+                                 help="use the default fast scale-up profile")
+    monitor_profile.add_argument("--conservative", dest="aggressive", action="store_false",
+                                 help="start at 4 and wait longer between scale-up steps")
+    monitor.set_defaults(aggressive=True)
     monitor.add_argument("--max-concurrency", type=int, default=None,
                          help="optional explicit concurrency ceiling (default: no ceiling)")
     monitor.set_defaults(handler=_monitor)
@@ -163,7 +168,12 @@ def _parser() -> argparse.ArgumentParser:
                      help="metrics polling interval in seconds (default: 1.0)")
     run.add_argument("--state-file", default="vllm-automantis-state.json", help="JSON path readable by the worker")
     run.add_argument("--verbose", action="store_true", help="also print recommendations to the terminal")
-    run.add_argument("--aggressive", action="store_true", help="use faster low-cache recovery with hard queue and KV guards")
+    run_profile = run.add_mutually_exclusive_group()
+    run_profile.add_argument("--aggressive", dest="aggressive", action="store_true",
+                             help="use the default fast scale-up profile")
+    run_profile.add_argument("--conservative", dest="aggressive", action="store_false",
+                             help="start at 4 and wait longer between scale-up steps")
+    run.set_defaults(aggressive=True)
     run.add_argument("--max-concurrency", type=int, default=None,
                      help="optional explicit concurrency ceiling (default: no ceiling)")
     run.add_argument("command", nargs=argparse.REMAINDER, help="worker command after --")

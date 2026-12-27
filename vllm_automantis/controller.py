@@ -15,6 +15,10 @@ import time
 
 DEFAULT_POLL_INTERVAL_S = 1.0
 DEFAULT_KV_PREDICTION_HORIZON_S = 4.0
+DEFAULT_INITIAL_CONCURRENCY = 24
+DEFAULT_COOLDOWN_S = 2.0
+CONSERVATIVE_INITIAL_CONCURRENCY = 4
+CONSERVATIVE_COOLDOWN_S = 12.0
 
 
 @dataclass(frozen=True)
@@ -110,12 +114,12 @@ class AutoMantisController:
     """
 
     def __init__(self, *, min_concurrency: int = 1, max_concurrency: Optional[int] = None,
-                 initial_concurrency: int = 4, kv_high: float = 0.85,
+                 initial_concurrency: int = DEFAULT_INITIAL_CONCURRENCY, kv_high: float = 0.85,
                  kv_low: float = 0.75, gen_tok_high: Optional[float] = None,
-                 gen_tok_low: Optional[float] = None, cooldown_s: float = 12.0,
+                 gen_tok_low: Optional[float] = None, cooldown_s: float = DEFAULT_COOLDOWN_S,
                  decrease_fast: int = 4, decrease_slow: int = 2,
                  increase_step: int = 2, learned_high_ratio: float = 0.90,
-                 learned_low_ratio: float = 0.78, aggressive: bool = False,
+                 learned_low_ratio: float = 0.78, aggressive: bool = True,
                  stable_low_cache_s: float = 10.0,
                  low_cache_cooldown_s: float = 4.0,
                  aggressive_cooldown_s: float = 5.0,
@@ -194,9 +198,13 @@ class AutoMantisController:
         self._probe_rate: Optional[float] = None
 
     @classmethod
-    def from_env(cls, *, prefix: str = "", aggressive: bool = False,
+    def from_env(cls, *, prefix: str = "", aggressive: bool = True,
                  max_concurrency: Optional[int] = None) -> "AutoMantisController":
-        """Build from common environment variables (all values are optional)."""
+        """Build the fast default profile, or a slower profile when requested.
+
+        Explicit environment values always win, so deployments can lower the
+        initial target or lengthen the scale-up cooldown for smaller GPUs.
+        """
         def value(name: str, default: str) -> str:
             return os.getenv(prefix + name, default)
 
@@ -209,12 +217,17 @@ class AutoMantisController:
             max_concurrency=(max_concurrency if max_concurrency is not None else
                              (int(value("MAX_CONCURRENCY", ""))
                               if value("MAX_CONCURRENCY", "").strip() else None)),
-            initial_concurrency=int(value("INITIAL_CONCURRENCY", "4")),
+            initial_concurrency=int(value(
+                "INITIAL_CONCURRENCY",
+                str(DEFAULT_INITIAL_CONCURRENCY if aggressive else CONSERVATIVE_INITIAL_CONCURRENCY),
+            )),
             kv_high=float(value("KV_HIGH", "0.85")),
             kv_low=float(value("KV_LOW", "0.75")),
             gen_tok_high=optional_float("GEN_TOK_HIGH"),
             gen_tok_low=optional_float("GEN_TOK_LOW"),
-            cooldown_s=float(value("COOLDOWN_S", "12")),
+            cooldown_s=float(value(
+                "COOLDOWN_S", str(DEFAULT_COOLDOWN_S if aggressive else CONSERVATIVE_COOLDOWN_S),
+            )),
             aggressive=aggressive,
             aggressive_kv_high=float(value("AGGRESSIVE_KV_HIGH", "0.82")),
             emergency_cooldown_s=float(value("EMERGENCY_COOLDOWN_S", "20")),

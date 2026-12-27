@@ -124,11 +124,13 @@ The server exposes `poll_vllm_metrics`, `get_concurrency_recommendation`, and `r
 
 The class accepts matching keyword arguments, so applications can load environment variables using their preferred configuration library:
 
+The default profile starts at 24 requests, has no fixed concurrency ceiling, and scales up every 2 seconds while projected KV stays below the target band. It still immediately backs off for new preemptions, vLLM waiting requests, or projected KV above 84%. Use `--conservative` to start at 4 and wait 12 seconds between scale-up steps. You can tune either profile further with environment variables.
+
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `MIN_CONCURRENCY` | `1` | Lowest target |
 | `MAX_CONCURRENCY` | unset | Optional explicit ceiling; unset means no fixed ceiling |
-| `INITIAL_CONCURRENCY` | `4` | Starting target |
+| `INITIAL_CONCURRENCY` | `24` (fast) / `4` (`--conservative`) | Starting target |
 | `POLL_INTERVAL_S` | `1.0` | vLLM metrics poll interval in seconds |
 | `KV_PREDICTION_HORIZON_S` | `4` | Seconds ahead for the KV projection |
 | `KV_TARGET` | `0.80` | Desired KV-cache operating point |
@@ -141,10 +143,22 @@ The class accepts matching keyword arguments, so applications can load environme
 | `KV_HIGH` / `KV_LOW` | legacy values | Retained for compatibility and calibration metadata |
 | `GEN_TOK_HIGH` | unset | Optional legacy threshold retained in decision metadata |
 | `GEN_TOK_LOW` | unset | Optional legacy threshold retained in decision metadata; set together with high |
-| `COOLDOWN_S` | `12` | Minimum time between target changes |
-| `POLL_INTERVAL_S` | `7` in example | Metrics polling cadence |
+| `COOLDOWN_S` | `2` (fast) / `12` (`--conservative`) | Minimum time between scale-up changes |
+| `POLL_INTERVAL_S` | `1.0` | Metrics polling cadence |
 
 `GEN_TOK_HIGH` and `GEN_TOK_LOW` remain accepted and reported for compatibility; the predictive KV band controls scale changes.
+
+For example, tune a smaller GPU down without changing code:
+
+```console
+INITIAL_CONCURRENCY=8 COOLDOWN_S=10 vllm-automantis run --metrics-url http://localhost:8000/metrics -- python worker.py
+```
+
+Or select the slower built-in profile:
+
+```console
+vllm-automantis run --conservative --metrics-url http://localhost:8000/metrics -- python worker.py
+```
 
 ## Assets
 

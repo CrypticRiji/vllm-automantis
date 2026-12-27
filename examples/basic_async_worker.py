@@ -28,7 +28,7 @@ async def process_job(job_id):
 
 
 async def run_worker():
-    controller = AutoMantisController()
+    controller = AutoMantisController.from_env()
     # Reserve the configured maximum; changing the target only gates admission
     # of new jobs, so in-flight work is never cancelled when the target drops.
     max_slots = controller.max_concurrency

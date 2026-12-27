@@ -67,6 +67,8 @@ def parse_prometheus(text: str) -> dict[str, float]:
         "vllm:preemptions_total": "num_preemptions_total",
         "vllm:gpu_cache_usage_perc": "gpu_cache_usage_perc",
         "vllm:kv_cache_usage_perc": "gpu_cache_usage_perc",
+        "vllm:num_requests_running": "running_requests",
+        "vllm:num_requests_waiting": "waiting_requests",
     }
     for line in text.splitlines():
         line = line.strip()
@@ -147,6 +149,15 @@ class AutoMantisController:
             gen_tok_low=optional_float("GEN_TOK_LOW"),
             cooldown_s=float(value("COOLDOWN_S", "12")),
         )
+
+    def reset_calibration(self) -> None:
+        """Clear metric history and learned throughput while keeping the target."""
+        self.stable_peak_tok_s = None
+        self._last_tokens = None
+        self._last_preemptions = None
+        self._last_time = None
+        self._last_change_at = float("-inf")
+        self._pending_fast_reason = None
 
     def update_metrics(self, metrics: Mapping[str, float], *, now: Optional[float] = None) -> ControlDecision:
         """Consume a parsed metric mapping and return the current decision."""

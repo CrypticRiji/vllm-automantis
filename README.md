@@ -2,6 +2,10 @@
 
 ![vLLM_automantis Before and After](assets/Gemini_Generated_Gif_automantis.gif)
 
+| Python library | CLI | MCP server |
+| --- | --- | --- |
+| `AutoMantisController` in your Python worker | `vllm-automantis monitor` or `run` | `pip install "vllm-automantis[mcp]"`, then `vllm-automantis-mcp` |
+
 Lightweight hysteresis-based concurrency controller for **vLLM** batch jobs.  
 Prevents **KV-cache thrashing** and **preemption storms** on mixed-length prompts — without wasting paid GPU time.
 
@@ -45,6 +49,37 @@ controller = AutoMantisController()  # generic defaults: concurrency 1..32, star
 ```
 
 See [`examples/basic_async_worker.py`](examples/basic_async_worker.py) for a runnable async worker and Prometheus polling loop.
+
+### CLI
+
+Install the base package to get the `vllm-automantis` command:
+
+```console
+vllm-automantis monitor --metrics-url http://localhost:8000/metrics
+vllm-automantis monitor --metrics-url http://localhost:8000/metrics --json
+vllm-automantis run --metrics-url http://localhost:8000/metrics --state-file ./automantis-state.json -- python worker.py
+```
+
+`monitor` prints running/waiting requests when the vLLM exporter exposes them, plus the throughput, KV cache, preemption delta, and recommended target. `--json` emits one JSON object per poll. `run` starts the command and atomically updates the JSON state file every poll interval. It also sets `VLLM_AUTOMANTIS_STATE_FILE` in the worker's environment. The worker can read the current `target_concurrency` from that file without importing this package:
+
+```python
+import json, os
+with open(os.environ["VLLM_AUTOMANTIS_STATE_FILE"], encoding="utf-8") as state_file:
+    target_concurrency = json.load(state_file)["target_concurrency"]
+```
+
+Both CLI modes accept `--interval` (seconds); `run` also accepts `--verbose` to print recommendations while the worker runs.
+
+### MCP server
+
+Install the optional MCP extra and launch its stdio server:
+
+```console
+python -m pip install "vllm-automantis[mcp]"
+vllm-automantis-mcp
+```
+
+The server exposes `poll_vllm_metrics`, `get_concurrency_recommendation`, and `reset_calibration`. Set `VLLM_METRICS_URL` to change the default endpoint. Configure MCP clients (Codex, Copilot, Claude, Cursor, and others) to launch `vllm-automantis-mcp` as a stdio server.
 
 ### Configuration
 

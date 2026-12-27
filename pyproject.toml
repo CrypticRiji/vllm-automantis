@@ -12,5 +12,12 @@ license = {text = "MIT"}
 authors = [{name = "vllm-automantis contributors"}]
 dependencies = []
 
+[project.optional-dependencies]
+mcp = ["mcp>=1.2,<2"]
+
+[project.scripts]
+vllm-automantis = "vllm_automantis.cli:main"
+vllm-automantis-mcp = "vllm_automantis.mcp_server:main"
+
 [tool.setuptools]
 packages = ["vllm_automantis"]

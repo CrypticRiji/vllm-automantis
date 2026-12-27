@@ -36,29 +36,34 @@ class RequestAdmissionGate:
     def __init__(self, *, state_file: str | Path,
                  metrics_url: str = "http://localhost:8000/metrics",
                  kv_cache_limit: float = 0.82,
+                 kv_projected_limit: float = 0.83,
+                 projection_horizon_s: float = 6.0,
                  poll_interval_s: float = 0.5,
                  min_start_interval_s: float = 1.0,
                  request_timeout_s: float = 5.0):
-        if not 0 < kv_cache_limit <= 1:
-            raise ValueError("kv_cache_limit must be in (0, 1]")
-        if poll_interval_s <= 0 or min_start_interval_s < 0 or request_timeout_s <= 0:
+        if not 0 < kv_cache_limit <= 1 or not 0 < kv_projected_limit <= 1:
+            raise ValueError("KV limits must be in (0, 1]")
+        if projection_horizon_s <= 0 or poll_interval_s <= 0 or min_start_interval_s < 0 or request_timeout_s <= 0:
             raise ValueError("poll and timeout values must be positive")
         self.state_file = Path(state_file)
         self.metrics_url = metrics_url
         self.kv_cache_limit = kv_cache_limit
+        self.kv_projected_limit = kv_projected_limit
+        self.projection_horizon_s = projection_horizon_s
         self.poll_interval_s = poll_interval_s
         self.min_start_interval_s = min_start_interval_s
         self.request_timeout_s = request_timeout_s
         self._lock = threading.Lock()
         self._last_admission = float("-inf")
+        self._last_kv: Optional[float] = None
+        self._last_kv_time: Optional[float] = None
 
-    def _target(self) -> Optional[int]:
+    def _state(self) -> dict[str, object]:
         try:
             payload = json.loads(self.state_file.read_text(encoding="utf-8"))
-            target = payload.get("target_concurrency")
-            return target if isinstance(target, int) and target > 0 else None
+            return payload if isinstance(payload, dict) else {}
         except (OSError, ValueError, TypeError):
-            return None
+            return {}
 
     def _metrics(self) -> dict[str, float]:
         with urlopen(self.metrics_url, timeout=self.request_timeout_s) as response:
@@ -69,17 +74,31 @@ class RequestAdmissionGate:
         with self._lock:
             while True:
                 try:
-                    target = self._target()
+                    state = self._state()
+                    target = state.get("target_concurrency")
                     metrics = self._metrics()
                     running = metrics.get("running_requests")
                     waiting = metrics.get("waiting_requests")
                     cache = metrics.get("gpu_cache_usage_perc")
                     now = time.monotonic()
+                    dt = now - self._last_kv_time if self._last_kv_time is not None else 0.0
+                    kv_rate = ((cache - self._last_kv) / dt
+                               if cache is not None and self._last_kv is not None and dt > 0 else 0.0)
+                    local_projection = (cache + kv_rate * self.projection_horizon_s
+                                        if cache is not None else float("inf"))
+                    state_projection = state.get("kv_projected")
+                    if not isinstance(state_projection, (int, float)) or not math.isfinite(state_projection):
+                        state_projection = local_projection
+                    kv_projected = max(local_projection, float(state_projection))
+                    if cache is not None:
+                        self._last_kv, self._last_kv_time = cache, now
                     if (target is not None and running is not None and waiting is not None
                             and cache is not None and math.isfinite(running)
                             and math.isfinite(waiting) and math.isfinite(cache)
+                            and isinstance(target, int) and target > 0
                             and running < target and waiting == 0
                             and cache < self.kv_cache_limit
+                            and kv_projected <= self.kv_projected_limit
                             and now - self._last_admission >= self.min_start_interval_s):
                         self._last_admission = now
                         return

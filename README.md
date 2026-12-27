@@ -22,13 +22,12 @@ When running large batch jobs (translations, summarization, synthetic data, bulk
 
 `vLLM_automantis` polls vLLM's local Prometheus `/metrics` endpoint and dynamically adjusts your worker's concurrency (`asyncio.Semaphore` / job limit) using a **hysteresis feedback loop**:
 
-- **Emergency throttle:** on a new waiting queue, any new preemption, or `KV cache >= 92%`, cut the target to 75% and pause recovery for 25 seconds
-- **Pressure throttle (`-4` jobs):** when `KV cache >= 85%` but below 92%
-- **Soft throttle (`-2` jobs):** when generation throughput crosses its configured or learned high threshold
-- **Gentle scale-up (`+1` or `+2` jobs):** only with an empty queue, no new preemptions, and `KV cache < 75%` (`+2` below 65%, otherwise `+1`)
-- **Deadband (hold):** keep concurrency steady inside the sweet spot so the controller doesn't oscillate
+- **Predictive throttle (`-4` jobs):** when the six-second KV projection exceeds 83%, close request admission and pause recovery for 25 seconds
+- **Emergency throttle:** on a new waiting queue or any new preemption, cut the target to 75% and pause recovery for 25 seconds
+- **Predictive scale-up (`+4` / `+2` jobs):** only with an empty queue, no new preemptions, and projected KV below 77% (`+4` below 70%, otherwise `+2`)
+- **Deadband (hold):** keep concurrency steady when projected KV is 77–83% so the controller doesn't oscillate
 
-By default, throughput thresholds are learned from the highest observed stable rate, with high/low thresholds at 90%/78% of that peak. Cache pressure and preemptions remain the primary hardware-independent signals. No external API or runtime dependency is required; the controller is a small CPU-side loop beside vLLM.
+Generation throughput and optional learned thresholds remain available in the decision metadata. Admission and concurrency changes use the projected KV band and preemption/queue signals. No external API or runtime dependency is required; the controller is a small CPU-side loop beside vLLM.
 
 ## Real-World Snapshot (AdamantisOS i18n Pipeline)
 
@@ -38,7 +37,7 @@ Empirical A100-SMX preset and observations from a live translation batch (these 
 | --- | --- |
 | Preset concurrency bounds | `min=12`, `max=42` |
 | Throughput high / low | `490 / 430 tok/s` |
-| KV cache high / low | `85% / 75%` |
+| Predicted KV target band | `77–83%` |
 | Observed pressure point | Around `500 generation tok/s`; long documents raised KV use and preemptions sooner than short chunks |
 
 ## Quickstart
@@ -48,7 +47,7 @@ Install from PyPI with `python -m pip install "vllm-automantis"`, then use the c
 ```python
 from vllm_automantis import AutoMantisController
 
-controller = AutoMantisController()  # generic defaults: concurrency 1..32, start 4
+controller = AutoMantisController()  # generic defaults: concurrency 1..42, start 4
 ```
 
 See [`examples/basic_async_worker.py`](examples/basic_async_worker.py) for a runnable async worker and Prometheus polling loop.
@@ -77,7 +76,7 @@ with open(os.environ["VLLM_AUTOMANTIS_STATE_FILE"], encoding="utf-8") as state_f
     target_concurrency = json.load(state_file)["target_concurrency"]
 ```
 
-For request-by-request safety, call `RequestAdmissionGate.wait_until_open()` immediately before every POST to vLLM. It rereads the live metrics and target and waits unless running requests are below target, waiting is zero, and KV use is below 82%. Calls in one process are spaced by at least one second so a single scrape cannot authorize a burst. Existing requests are allowed to finish.
+For request-by-request safety, call `RequestAdmissionGate.wait_until_open()` immediately before every POST to vLLM. It rereads the live metrics and target and waits unless running requests are below target, waiting is zero, current KV use is below 82%, and the six-second KV projection is at most 83%. Calls in one process are spaced by at least one second so a single scrape cannot authorize a burst. Existing requests are allowed to finish.
 
 ```python
 import os
@@ -87,6 +86,8 @@ admission = RequestAdmissionGate(
     state_file=os.environ["VLLM_AUTOMANTIS_STATE_FILE"],
     metrics_url="http://127.0.0.1:8000/metrics",
     kv_cache_limit=0.82,
+    kv_projected_limit=0.83,
+    projection_horizon_s=6.0,
 )
 
 def request_vllm(request):
@@ -94,7 +95,7 @@ def request_vllm(request):
     return send_request(request)
 ```
 
-Both CLI modes accept `--interval` (seconds); `run` also accepts `--verbose` to print recommendations while the worker runs. Both modes default to `max_concurrency=42`; pass `--max-concurrency N` to override. For the current RunPod workload, start with `--max-concurrency 36`. `--aggressive` keeps the same safety guards and ceiling, with faster recovery only while cache is below 75%. The controller holds from 75% to 85%, cuts by four jobs at 85%, and at 92%, a new preemption, or a newly non-empty queue cuts the target to 75% and pauses scale-up for 25 seconds. A non-empty queue always blocks increases. Below 65% cache, eligible increases are two jobs; from 65% to below 75%, they are one job. Apply `RequestAdmissionGate` before each HTTP call to prevent a worker-side burst from filling vLLM's internal waiting queue.
+Both CLI modes accept `--interval` (seconds); `run` also accepts `--verbose` to print recommendations while the worker runs. Both modes default to `max_concurrency=42`; pass `--max-concurrency N` to override. The KV predictor uses a six-second horizon by default, configurable with `KV_PREDICTION_HORIZON_S`. When projected KV exceeds 83%, the target drops by four and the client gate closes. The controller holds in the 77–83% projected band and scales up below 77% (+4 below 70%, otherwise +2) when the queue is empty and no preemption delta occurred. A fresh waiting queue or preemption still causes the immediate 75% emergency reduction. Apply `RequestAdmissionGate` before each HTTP call; it also closes on current KV at 82%.
 
 ### MCP server
 
@@ -127,14 +128,17 @@ The class accepts matching keyword arguments, so applications can load environme
 | `MIN_CONCURRENCY` | `1` | Lowest target |
 | `MAX_CONCURRENCY` | `42` | Highest target; CLI `--max-concurrency` overrides |
 | `INITIAL_CONCURRENCY` | `4` | Starting target |
-| `KV_HIGH` | `0.85` | Begin pressure throttling at or above this cache fraction |
-| `KV_LOW` | `0.75` | Scale up only below this cache fraction and with no waiting requests |
-| `GEN_TOK_HIGH` | unset | Optional fixed throughput throttle threshold |
-| `GEN_TOK_LOW` | unset | Optional fixed throughput scale-up threshold; set together with high |
+| `KV_PREDICTION_HORIZON_S` | `6` | Seconds ahead for the KV projection |
+| `KV_PREDICTIVE_HIGH` | `0.83` | Predictive throttle threshold; subtract four and close admission above it |
+| `KV_PREDICTIVE_LOW` | `0.77` | Lower edge of the hold band |
+| `KV_PREDICTIVE_VERY_LOW` | `0.70` | Below this projected cache, increase by four instead of two |
+| `KV_HIGH` / `KV_LOW` | legacy values | Retained for compatibility and calibration metadata |
+| `GEN_TOK_HIGH` | unset | Optional legacy threshold retained in decision metadata |
+| `GEN_TOK_LOW` | unset | Optional legacy threshold retained in decision metadata; set together with high |
 | `COOLDOWN_S` | `12` | Minimum time between target changes |
 | `POLL_INTERVAL_S` | `7` in example | Metrics polling cadence |
 
-When both generation thresholds are set (for example `490` and `430` on the A100-SMX pipeline), fixed limits are used. When neither is set, the stable peak is learned and thresholds are derived at 90% high and 78% low.
+`GEN_TOK_HIGH` and `GEN_TOK_LOW` remain accepted and reported for compatibility; the predictive KV band controls scale changes.
 
 ## Assets
 

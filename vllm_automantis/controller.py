@@ -32,12 +32,15 @@ class ControlDecision:
     stable_peak_tok_s: Optional[float]
     gen_tok_high: Optional[float]
     gen_tok_low: Optional[float]
+    kv_rate: float = 0.0
+    kv_projected: float = 0.0
 
     def format_log(self) -> str:
         rate = "n/a" if self.gen_tok_s is None else f"{self.gen_tok_s:.1f} tok/s"
         return (f"AutoMantis {self.old_target} -> {self.target} ({self.reason}; "
                 f"gen={rate}, kv={self.kv_cache:.1%}, "
-                f"preemptions_delta={self.preemptions_delta:g})")
+                f"preemptions_delta={self.preemptions_delta:g}, "
+                f"kv_projected={self.kv_projected:.1%}, kv_rate={self.kv_rate:+.3%}/s)")
 
 
 def _metric_value(metrics: Mapping[str, float], *names: str) -> float:
@@ -112,7 +115,11 @@ class AutoMantisController:
                  aggressive_kv_high: float = 0.82,
                  emergency_cooldown_s: float = 20.0,
                  pressure_cooldown_s: float = 10.0,
-                 recovery_cooldown_s: float = 25.0):
+                 recovery_cooldown_s: float = 25.0,
+                 kv_prediction_horizon_s: float = 6.0,
+                 kv_predictive_high: float = 0.83,
+                 kv_predictive_low: float = 0.77,
+                 kv_predictive_very_low: float = 0.70):
         if min_concurrency < 1 or max_concurrency < min_concurrency:
             raise ValueError("concurrency bounds must satisfy 1 <= min <= max")
         if (gen_tok_high is None) != (gen_tok_low is None):
@@ -123,6 +130,9 @@ class AutoMantisController:
             raise ValueError("cache thresholds must satisfy 0 <= low < high <= 1")
         if not kv_low < aggressive_kv_high <= 1:
             raise ValueError("aggressive_kv_high must be above kv_low and at most 1")
+        if (kv_prediction_horizon_s <= 0 or not 0 <= kv_predictive_very_low
+                < kv_predictive_low < kv_predictive_high <= 1):
+            raise ValueError("invalid predictive KV horizon or thresholds")
         self.min_concurrency = min_concurrency
         self.max_concurrency = max_concurrency
         self.target_concurrency = min(max(initial_concurrency, min_concurrency), max_concurrency)
@@ -141,6 +151,10 @@ class AutoMantisController:
         self.emergency_cooldown_s = emergency_cooldown_s
         self.pressure_cooldown_s = pressure_cooldown_s
         self.recovery_cooldown_s = recovery_cooldown_s
+        self.kv_prediction_horizon_s = kv_prediction_horizon_s
+        self.kv_predictive_high = kv_predictive_high
+        self.kv_predictive_low = kv_predictive_low
+        self.kv_predictive_very_low = kv_predictive_very_low
         self.stable_peak_tok_s: Optional[float] = None
         self._last_tokens: Optional[float] = None
         self._last_preemptions: Optional[float] = None
@@ -152,6 +166,9 @@ class AutoMantisController:
         self._last_pressure_at = float("-inf")
         self._recovery_until = float("-inf")
         self._was_waiting = False
+        self._last_kv: Optional[float] = None
+        self._last_kv_time: Optional[float] = None
+        self._prediction_active = False
 
     @classmethod
     def from_env(cls, *, prefix: str = "", aggressive: bool = False,
@@ -179,6 +196,10 @@ class AutoMantisController:
             emergency_cooldown_s=float(value("EMERGENCY_COOLDOWN_S", "20")),
             pressure_cooldown_s=float(value("PRESSURE_COOLDOWN_S", "10")),
             recovery_cooldown_s=float(value("RECOVERY_COOLDOWN_S", "25")),
+            kv_prediction_horizon_s=float(value("KV_PREDICTION_HORIZON_S", "6")),
+            kv_predictive_high=float(value("KV_PREDICTIVE_HIGH", "0.83")),
+            kv_predictive_low=float(value("KV_PREDICTIVE_LOW", "0.77")),
+            kv_predictive_very_low=float(value("KV_PREDICTIVE_VERY_LOW", "0.70")),
         )
 
     def reset_calibration(self) -> None:
@@ -194,6 +215,9 @@ class AutoMantisController:
         self._last_pressure_at = float("-inf")
         self._recovery_until = float("-inf")
         self._was_waiting = False
+        self._last_kv = None
+        self._last_kv_time = None
+        self._prediction_active = False
 
     def update_metrics(self, metrics: Mapping[str, float], *, now: Optional[float] = None) -> ControlDecision:
         """Consume a parsed metric mapping and return the current decision."""
@@ -202,6 +226,11 @@ class AutoMantisController:
         preemptions = _metric_value(metrics, "num_preemptions_total", "vllm:num_preemptions_total", "vllm:preemptions_total")
         cache = _normalize_cache(_metric_value(metrics, "gpu_cache_usage_perc", "kv_cache_usage_perc", "vllm:gpu_cache_usage_perc", "vllm:kv_cache_usage_perc"))
         waiting = max(0.0, float(metrics.get("waiting_requests", 0.0)))
+        kv_dt = timestamp - self._last_kv_time if self._last_kv_time is not None else 0.0
+        kv_rate = ((cache - self._last_kv) / kv_dt
+                   if self._last_kv is not None and kv_dt > 0 else 0.0)
+        kv_projected = cache + kv_rate * self.kv_prediction_horizon_s
+        self._last_kv, self._last_kv_time = cache, timestamp
         gen_rate: Optional[float] = None
         preempt_delta = 0.0
         has_previous_sample = self._last_time is not None and timestamp > self._last_time
@@ -222,50 +251,41 @@ class AutoMantisController:
         high, low = self._thresholds()
         old = self.target_concurrency
         reason = "hold"
-        emergency = waiting > 0 or preempt_delta > 0 or cache >= 0.92
-        emergency_reason = (
-            "preemptions" if preempt_delta > 0 else
-            "kv_critical" if cache >= 0.92 else
-            "queue_waiting"
-        )
+        emergency = waiting > 0 or preempt_delta > 0
+        emergency_reason = "preemptions" if preempt_delta > 0 else "queue_waiting"
         # A waiting queue is an episode: cut once on entry, then keep the
-        # queue lock engaged. Critical cache or fresh preemptions can trigger
-        # another cut after the short emergency cooldown.
+        # queue lock engaged. Fresh preemption deltas always apply immediately.
         emergency_due = (
-            preempt_delta > 0 or cache >= 0.92
+            preempt_delta > 0
             or (waiting > 0 and not self._was_waiting)
         )
-        if emergency and emergency_due and timestamp - self._last_emergency_at >= self.emergency_cooldown_s:
+        if emergency and emergency_due and (
+                preempt_delta > 0 or timestamp - self._last_emergency_at >= self.emergency_cooldown_s):
             reason = emergency_reason
             self.target_concurrency = max(
                 self.min_concurrency, int(self.target_concurrency * 0.75)
             )
             self._last_emergency_at = timestamp
             self._recovery_until = timestamp + self.recovery_cooldown_s
-        elif cache >= 0.85 and timestamp - self._last_pressure_at >= self.pressure_cooldown_s:
-            reason = "kv_high"
+        elif kv_projected > self.kv_predictive_high and not self._prediction_active:
+            reason = "kv_predictive_high"
             self.target_concurrency -= 4
-            self._last_pressure_at = timestamp
+            self._prediction_active = True
             self._recovery_until = timestamp + self.recovery_cooldown_s
-        elif waiting == 0 and cache < 0.75:
-            if (high is not None and gen_rate is not None and gen_rate >= high
-                    and timestamp - self._last_change_at >= self.cooldown_s):
-                reason = "gen_tok_high"
-                self.target_concurrency -= self.decrease_slow
-                self._recovery_until = timestamp + self.recovery_cooldown_s
-            elif preempt_delta == 0:
-                stable_below_70 = (
-                    self._below_70_since is not None
-                    and timestamp - self._below_70_since >= self.stable_low_cache_s
-                )
-                up_cooldown = (self.aggressive_low_cache_cooldown_s if self.aggressive and stable_below_70
-                               else self.low_cache_cooldown_s if stable_below_70
-                               else self.aggressive_cooldown_s if self.aggressive
-                               else self.cooldown_s)
-                if has_previous_sample and timestamp >= self._recovery_until and timestamp - self._last_change_at >= up_cooldown:
-                    step = 2 if cache < 0.65 else 1
-                    reason = "low_cache"
-                    self.target_concurrency += step
+            self._last_pressure_at = timestamp
+        elif kv_projected > self.kv_predictive_high:
+            reason = "kv_predictive_hold"
+        elif kv_projected <= self.kv_predictive_low:
+            self._prediction_active = False
+            if waiting == 0 and preempt_delta == 0:
+                if has_previous_sample and timestamp >= self._recovery_until:
+                    step = (4 if kv_projected < self.kv_predictive_very_low
+                            else 2 if kv_projected < self.kv_predictive_low else 0)
+                    if step and timestamp - self._last_change_at >= self.cooldown_s:
+                        reason = "kv_predictive_low"
+                        self.target_concurrency += step
+        elif self.kv_predictive_low < kv_projected <= self.kv_predictive_high:
+            reason = "kv_predictive_deadband"
 
         self._was_waiting = waiting > 0
 
@@ -276,7 +296,8 @@ class AutoMantisController:
         else:
             reason = "hold"
         return ControlDecision(changed, old, self.target_concurrency, reason, gen_rate,
-                               preempt_delta, cache, self.stable_peak_tok_s, high, low)
+                               preempt_delta, cache, self.stable_peak_tok_s, high, low,
+                               kv_rate, kv_projected)
 
     def _thresholds(self) -> tuple[Optional[float], Optional[float]]:
         if self.gen_tok_high is not None:

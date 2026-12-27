@@ -22,7 +22,8 @@ vllm:gpu_cache_usage_perc 72.5
                                 "gpu_cache_usage_perc": .86}, now=1)
         self.assertTrue(d.changed)
         self.assertEqual(d.target, 16)
-        self.assertEqual(d.reason, "kv_high")
+        self.assertEqual(d.reason, "kv_predictive_high")
+        self.assertAlmostEqual(d.kv_projected, .86)
 
     def test_preemption_delta_fast_decrease(self):
         ctl = AutoMantisController(initial_concurrency=20, cooldown_s=10)
@@ -51,7 +52,7 @@ vllm:gpu_cache_usage_perc 72.5
                             "gpu_cache_usage_perc": .5}, now=0)
         d = ctl.update_metrics({"generation_tokens_total": 500, "num_preemptions_total": 0,
                                 "gpu_cache_usage_perc": .5}, now=1)
-        self.assertEqual(d.target, 8)
+        self.assertEqual(d.target, 12)
         self.assertEqual(d.gen_tok_high, 490)
 
     def test_learned_thresholds(self):

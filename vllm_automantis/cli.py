@@ -34,6 +34,8 @@ def _sample(controller: AutoMantisController, url: str) -> dict[str, object]:
         "gen_tok_s": decision.gen_tok_s,
         "preemptions_delta": decision.preemptions_delta,
         "kv_cache": decision.kv_cache,
+        "kv_rate": decision.kv_rate,
+        "kv_projected": decision.kv_projected,
         "stable_peak_tok_s": decision.stable_peak_tok_s,
         "gen_tok_high": decision.gen_tok_high,
         "gen_tok_low": decision.gen_tok_low,
@@ -67,6 +69,7 @@ def _print_sample(payload: dict[str, object], *, json_mode: bool) -> None:
     print(
         f"running/waiting={requests_text} | target={payload['target_concurrency']} | gen={rate_text} | "
         f"KV={float(payload['kv_cache']):.1%} | "
+        f"KV→={float(payload['kv_projected']):.1%} | "
         f"preemptionsΔ={payload['preemptions_delta']} | {payload['reason']}",
         flush=True,
     )
